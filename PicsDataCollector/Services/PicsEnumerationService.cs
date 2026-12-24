@@ -5,26 +5,34 @@ namespace PicsDataCollector.Services;
 public class PicsEnumerationService
 {
     private readonly SteamConnectionService _connectionService;
+    private readonly Func<Task> _renewSession;
 
-    /// <summary>
-    /// The API version used for the last enumeration (v1, v2, or PICS)
-    /// </summary>
-    public string LastApiVersionUsed { get; private set; } = "PICS";
+    // Each Steam call gets 3 tries. A Steam session call renews the session between tries; an app-list page
+    // waits 5 s, and two waits keep the retry wait of one page under 30 s.
+    private const int MaxAttempts = 3;
+    private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
 
     public PicsEnumerationService(SteamConnectionService connectionService)
+        : this(connectionService, connectionService.RenewSessionAsync)
     {
-        _connectionService = connectionService;
     }
 
-    public async Task<List<uint>> EnumerateAllAppIdsAsync(bool incrementalOnly, uint lastChangeNumberSeen)
+    internal PicsEnumerationService(SteamConnectionService connectionService, Func<Task> renewSession)
+    {
+        _connectionService = connectionService;
+        _renewSession = renewSession;
+    }
+
+    // IsAppList is false for the list of changed apps, which names delisted games too, unlike Steam's app list.
+    public async Task<(List<uint> AppIds, bool IsAppList)> EnumerateAllAppIdsAsync(bool incrementalOnly, uint lastChangeNumberSeen)
     {
         // For full update with no existing data, use Steam Web API
         if (!incrementalOnly && lastChangeNumberSeen == 0)
         {
             Console.WriteLine("Full update mode: Using Steam Web API to get all app IDs");
-            var webApiApps = await GetAllAppIdsFromWebApiAsync();
+            List<uint> webApiApps = await GetAppListV1Async();
             Console.WriteLine($"Retrieved {webApiApps.Count} app IDs from Steam Web API");
-            return webApiApps;
+            return (webApiApps, true);
         }
 
         // For TRUE incremental updates, use proper PICS change tracking
@@ -32,14 +40,13 @@ public class PicsEnumerationService
         {
             Console.WriteLine($"True incremental update: Only fetching apps changed since #{lastChangeNumberSeen}");
 
-            var job = _connectionService.Apps.PICSGetChangesSince(lastChangeNumberSeen, sendAppChangelist: true, sendPackageChangelist: false);
-            var changes = await WaitForCallbackAsync(job);
+            SteamApps.PICSChangesCallback changes = await GetChangesSinceAsync($"Reading the apps changed since #{lastChangeNumberSeen}", lastChangeNumberSeen, sendAppChangelist: true);
 
             if (changes.RequiresFullUpdate || changes.RequiresFullAppUpdate)
             {
                 Console.WriteLine($"⚠️  PICS requires full update - change delta too large!");
                 Console.WriteLine($"   Falling back to Web API for full app list");
-                return await GetAllAppIdsFromWebApiAsync();
+                return (await GetAppListV1Async(), true);
             }
 
             // Return only the changed apps
@@ -47,59 +54,48 @@ public class PicsEnumerationService
             Console.WriteLine($"Found {changedAppIds.Count} apps with changes since #{lastChangeNumberSeen}");
             Console.WriteLine($"Current change number: #{changes.CurrentChangeNumber}");
 
-            LastApiVersionUsed = "PICS";
-            return changedAppIds;
+            return (changedAppIds, false);
         }
 
         // For partial/fallback enumeration (shouldn't normally hit this)
         Console.WriteLine("Partial enumeration mode (fallback) - using Web API");
-        return await GetAllAppIdsFromWebApiAsync();
+        return (await GetAppListV1Async(), true);
     }
 
-    private async Task<List<uint>> GetAllAppIdsFromWebApiAsync()
+    // Fails the run instead of saving change number 0, which would turn the next incremental run into a scan of every app.
+    public async Task<uint> GetCurrentChangeNumberAsync()
     {
-        // Try v2 first (no API key required), fall back to v1 if it fails
-        try
-        {
-            Console.WriteLine("Attempting to fetch app list via ISteamApps/GetAppList/v2 (no API key)...");
-            return await GetAppListV2Async();
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"Web API v2 failed: {ex.Message}");
-            Console.WriteLine("Falling back to IStoreService/GetAppList/v1 (requires API key)...");
-            return await GetAppListV1Async();
-        }
+        SteamApps.PICSChangesCallback changes = await GetChangesSinceAsync("Reading the current change number", 0, sendAppChangelist: false);
+        return changes.CurrentChangeNumber;
     }
 
-    private async Task<List<uint>> GetAppListV2Async()
+    // SteamKit2 fails every job sent on a dropped session at once, so the session is renewed before each new try.
+    private Task<SteamApps.PICSChangesCallback> GetChangesSinceAsync(string operation, uint changeNumber, bool sendAppChangelist)
     {
-        using (var steamApps = WebAPI.GetAsyncInterface("ISteamApps"))
+        return RetryAsync(operation, () =>
         {
-            // Call GetAppList v2 (no API key needed)
-            var response = await steamApps.CallAsync(
-                System.Net.Http.HttpMethod.Get,
-                "GetAppList",
-                version: 2
-            );
+            AsyncJob<SteamApps.PICSChangesCallback> job = _connectionService.Apps.PICSGetChangesSince(changeNumber, sendAppChangelist, sendPackageChangelist: false);
+            // SteamKit2 cancels a job at its own 10 s default, so the wait is set on the job itself.
+            job.Timeout = DepotMappingService.PicsJobLimit;
+            return job.ToTask();
+        }, _renewSession);
+    }
 
-            // Parse the response
-            var appList = response["applist"]["apps"];
-            var ids = new List<uint>(appList.Children.Count);
-
-            foreach (var app in appList.Children)
+    // Tries a call up to 3 times, running beforeNextTry between tries; every exception counts, a timed-out job's
+    // TaskCanceledException included. The last failure is rethrown, and so is a failure of beforeNextTry.
+    internal static async Task<T> RetryAsync<T>(string operation, Func<Task<T>> call, Func<Task> beforeNextTry)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
             {
-                uint appId = app["appid"].AsUnsignedInteger();
-                if (appId > 0)
-                {
-                    ids.Add(appId);
-                }
+                return await call();
             }
-
-            ids.Sort();
-            LastApiVersionUsed = "v2";
-            Console.WriteLine($"Successfully retrieved {ids.Count} apps from ISteamApps/GetAppList/v2");
-            return ids;
+            catch (Exception ex) when (attempt < MaxAttempts)
+            {
+                Console.WriteLine($"{operation}: attempt {attempt} of {MaxAttempts} failed: {ex.Message}");
+                await beforeNextTry();
+            }
         }
     }
 
@@ -114,6 +110,7 @@ public class PicsEnumerationService
 
         using (var storeService = WebAPI.GetAsyncInterface("IStoreService", apiKey))
         {
+            storeService.Timeout = DepotMappingService.PicsJobLimit;
             var allIds = new HashSet<uint>();
             uint? lastAppId = null;
             bool haveMoreResults = true;
@@ -141,12 +138,15 @@ public class PicsEnumerationService
                 }
 
                 // Call GetAppList v1 with pagination
-                var response = await storeService.CallAsync(
-                    System.Net.Http.HttpMethod.Get,
-                    "GetAppList",
-                    version: 1,
-                    args: parameters
-                );
+                KeyValue response = await GetAppListPageAsync(
+                    $"App list page {pageCount}",
+                    () => storeService.CallAsync(
+                        System.Net.Http.HttpMethod.Get,
+                        "GetAppList",
+                        version: 1,
+                        args: parameters),
+                    () => Task.Delay(RetryDelay),
+                    isFirstPage: pageCount == 1);
 
                 // Parse response
                 var apps = response["apps"];
@@ -163,7 +163,13 @@ public class PicsEnumerationService
                 haveMoreResults = response["have_more_results"].AsBoolean();
                 if (haveMoreResults)
                 {
-                    lastAppId = response["last_appid"].AsUnsignedInteger();
+                    // A missing last_appid reads as 0, which would fetch page 1 again and never finish.
+                    uint nextAppId = response["last_appid"].AsUnsignedInteger();
+                    if (nextAppId <= (lastAppId ?? 0))
+                    {
+                        throw new InvalidOperationException($"IStoreService/GetAppList/v1 page {pageCount} has more results but its last_appid {nextAppId} does not move past {lastAppId ?? 0}");
+                    }
+                    lastAppId = nextAppId;
                 }
 
                 Console.WriteLine($"Page {pageCount}: Retrieved {apps.Children.Count} apps (total so far: {allIds.Count})");
@@ -171,35 +177,35 @@ public class PicsEnumerationService
 
             var ids = allIds.ToList();
             ids.Sort();
-            LastApiVersionUsed = "v1";
             Console.WriteLine($"Successfully retrieved {ids.Count} apps from IStoreService/GetAppList/v1");
             return ids;
         }
     }
 
-    private async Task<T> WaitForCallbackAsync<T>(AsyncJob<T> job, TimeSpan? timeout = null) where T : CallbackMsg
+    internal static async Task<KeyValue> GetAppListPageAsync(
+        string operation,
+        Func<Task<KeyValue>> fetchPage,
+        Func<Task> beforeNextTry,
+        bool isFirstPage)
     {
-        var tcs = new TaskCompletionSource<T>();
-        var jobId = job.JobID;
-
-        Action<T>? handler = null;
-        handler = callback =>
+        KeyValue? lastEmptyPage = null;
+        try
         {
-            if (callback.JobID == jobId)
+            return await RetryAsync(operation, async () =>
             {
-                tcs.TrySetResult(callback);
-            }
-        };
-
-        using var subscription = _connectionService.CallbackManager.Subscribe(handler!);
-        using var cts = new CancellationTokenSource(timeout ?? TimeSpan.FromMinutes(5));
-
-        while (!tcs.Task.IsCompleted && !cts.Token.IsCancellationRequested)
-        {
-            _connectionService.CallbackManager.RunWaitCallbacks(TimeSpan.FromMilliseconds(50));
-            await Task.Delay(10);
+                lastEmptyPage = null;
+                KeyValue response = await fetchPage();
+                if (response["apps"].Children.Count == 0)
+                {
+                    lastEmptyPage = response;
+                    throw new InvalidOperationException($"{operation} returned no apps");
+                }
+                return response;
+            }, beforeNextTry);
         }
-
-        return await tcs.Task;
+        catch (InvalidOperationException) when (!isFirstPage && lastEmptyPage != null && !lastEmptyPage["have_more_results"].AsBoolean())
+        {
+            return lastEmptyPage;
+        }
     }
 }

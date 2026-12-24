@@ -2,10 +2,11 @@ name: Update PICS Depot Mappings
 
 on:
   # Run incremental every hour
-  # Run full update every Sunday at 4 AM UTC
+  # Run full update every Sunday at 4:30 AM UTC. Off the hour, so it does not queue behind the
+  # hourly run and get replaced by the next one waiting in the concurrency group.
   schedule:
     - cron: '0 * * * *'      # Incremental: Every hour
-    - cron: '0 4 * * 0'      # Full: Every Sunday at 4 AM UTC
+    - cron: '30 4 * * 0'     # Full: Every Sunday at 4:30 AM UTC
 
   # Allow manual trigger
   workflow_dispatch:
@@ -33,27 +34,32 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        timeout-minutes: 10
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        timeout-minutes: 10
+        uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '10.0.x'
 
       - name: Restore dependencies
+        timeout-minutes: 10
         run: dotnet restore PicsDataCollector/PicsDataCollector.csproj
 
       - name: Build project
+        timeout-minutes: 10
         run: dotnet build PicsDataCollector/PicsDataCollector.csproj --configuration Release --no-restore
 
       - name: Determine update mode
         id: mode
         run: |
           if [ "${{ github.event_name }}" == "schedule" ]; then
-            # Check if it's Sunday (day 0) for full update
-            if [ "$(date -u +%u)" == "7" ]; then
+            # Only the weekly timer starts a full run. The hourly timer also
+            # fires on Sundays and must stay incremental.
+            if [ "${{ github.event.schedule }}" == "30 4 * * 0" ]; then
               echo "mode=full" >> $GITHUB_OUTPUT
               echo "Running scheduled FULL update (weekly Sunday)"
             else
@@ -66,57 +72,136 @@ jobs:
             echo "Running manual ${{ github.event.inputs.mode }} update"
           fi
 
+      - name: Download latest release
+        id: latest
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/latest
+          # A draft release has no data file and is listed before the published ones.
+          # A failed lookup fails the run: treated as "no release", it would skip the shrink guard below.
+          for attempt in 1 2 3; do
+            if LATEST_TAG=$(gh release list --limit 1 --exclude-drafts --json tagName -q '.[0].tagName'); then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
+          if [ -z "$LATEST_TAG" ]; then
+            echo "No release yet"
+            exit 0
+          fi
+          echo "tag=$LATEST_TAG" >> $GITHUB_OUTPUT
+          # --clobber lets a retry overwrite a partial file from the failed attempt.
+          for attempt in 1 2 3; do
+            if gh release download "$LATEST_TAG" -p pics_depot_mappings.json -D /tmp/latest --clobber; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
+          latest_count=$(jq '.depotMappings | length' /tmp/latest/pics_depot_mappings.json)
+          echo "Latest release $LATEST_TAG has $latest_count depots"
+
+      # A run whose depot data matched the latest release published nothing and saved its metadata here.
+      # The key holds the release tag, so a saved change number only ever goes with the depot data it was checked against.
+      - name: Restore change number of unpublished runs
+        if: steps.latest.outputs.tag != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/carry
+          key: pics-change-number-${{ steps.latest.outputs.tag }}
+          restore-keys: pics-change-number-${{ steps.latest.outputs.tag }}-
+
+      # An incremental run continues from this file. A full run takes its app IDs and the apps not yet
+      # fetched, and it keeps what this file knew of an app that Steam cannot answer for.
+      - name: Seed run from latest release
+        run: |
+          if [ -f /tmp/carry/metadata.json ]; then
+            # Keeps the change number and pending apps of the last run that published nothing.
+            jq -c --slurpfile carried /tmp/carry/metadata.json '.metadata = $carried[0]' /tmp/latest/pics_depot_mappings.json > output/pics_depot_mappings.json
+          elif [ -f /tmp/latest/pics_depot_mappings.json ]; then
+            cp /tmp/latest/pics_depot_mappings.json output/pics_depot_mappings.json
+          else
+            echo "No release to seed from, so this run rebuilds the whole map"
+          fi
+
       - name: Run PICS data collector (Incremental)
         if: steps.mode.outputs.mode == 'incremental'
         env:
           STEAM_API_KEY: ${{ secrets.STEAM_KEY }}
-        run: dotnet run --project PicsDataCollector/PicsDataCollector.csproj --configuration Release -- --incremental
+        run: dotnet run --project PicsDataCollector/PicsDataCollector.csproj --configuration Release -- --incremental --resolve-depots-file extra-depots.txt
         timeout-minutes: 60
 
       - name: Run PICS data collector (Full)
         if: steps.mode.outputs.mode == 'full'
         env:
           STEAM_API_KEY: ${{ secrets.STEAM_KEY }}
-        run: dotnet run --project PicsDataCollector/PicsDataCollector.csproj --configuration Release -- --full
+        run: dotnet run --project PicsDataCollector/PicsDataCollector.csproj --configuration Release -- --full --resolve-depots-file extra-depots.txt
         timeout-minutes: 240
+
+      - name: Refuse a map cut short
+        run: |
+          NEW=$(jq '.depotMappings | length' output/pics_depot_mappings.json)
+          echo "New map has $NEW depots"
+          if [ ! -f /tmp/latest/pics_depot_mappings.json ]; then
+            if [ "$NEW" -lt "$MIN_DEPOTS" ]; then
+              echo "::error::First map has only $NEW depots, fewer than $MIN_DEPOTS"
+              exit 1
+            fi
+            exit 0
+          fi
+          OLD=$(jq '.depotMappings | length' /tmp/latest/pics_depot_mappings.json)
+          if [ $((NEW * 100)) -lt $((OLD * (100 - MAX_DROP_PERCENT))) ]; then
+            echo "::error::New map has $NEW depots, down from $OLD. Steam probably cut the run short, so nothing is published."
+            exit 1
+          fi
+        env:
+          MAX_DROP_PERCENT: 5
+          MIN_DEPOTS: 200000
 
       - name: Check for changes
         id: check_changes
         run: |
-          # Compare generated file against latest release to detect changes
-          if [ -f output/pics_depot_mappings.json ]; then
-            NEW_HASH=$(sha256sum output/pics_depot_mappings.json | cut -d' ' -f1)
-
-            # Try to download the file from the latest release for comparison
-            LATEST_TAG=$(gh release list --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || echo "")
-            if [ -n "$LATEST_TAG" ]; then
-              gh release download "$LATEST_TAG" -p "pics_depot_mappings.json" -D /tmp/old_release 2>/dev/null || true
-              if [ -f /tmp/old_release/pics_depot_mappings.json ]; then
-                OLD_HASH=$(sha256sum /tmp/old_release/pics_depot_mappings.json | cut -d' ' -f1)
-                if [ "$NEW_HASH" == "$OLD_HASH" ]; then
-                  echo "changed=false" >> $GITHUB_OUTPUT
-                  echo "No changes detected compared to latest release"
-                else
-                  echo "changed=true" >> $GITHUB_OUTPUT
-                  echo "Changes detected compared to latest release"
-                fi
-              else
-                echo "changed=true" >> $GITHUB_OUTPUT
-                echo "No previous release found to compare - treating as changed"
-              fi
-            else
-              echo "changed=true" >> $GITHUB_OUTPUT
-              echo "No releases exist yet - treating as changed"
+          set -o pipefail
+          # lastUpdated, nextUpdateDue and every discoveredAt change on each run, so only the depot data is compared.
+          digest() { jq -S -c 'del(.metadata) | .depotMappings |= map_values(del(.discoveredAt))' "$1" | sha256sum | cut -d' ' -f1; }
+          changed=true
+          if [ -f /tmp/latest/pics_depot_mappings.json ]; then
+            new_digest=$(digest output/pics_depot_mappings.json)
+            old_digest=$(digest /tmp/latest/pics_depot_mappings.json)
+            if [ "$new_digest" == "$old_digest" ]; then
+              changed=false
             fi
-          else
-            echo "changed=false" >> $GITHUB_OUTPUT
-            echo "Output file not found"
           fi
-        env:
-          GH_TOKEN: ${{ github.token }}
+          if [ "$changed" == false ]; then
+            echo "changed=false" >> $GITHUB_OUTPUT
+            echo "No changes detected compared to latest release"
+            # Nothing is published, so the next run gets this run's change number and pending apps from the cache.
+            mkdir -p /tmp/carry
+            jq -c '.metadata' output/pics_depot_mappings.json > /tmp/carry/metadata.json
+          else
+            echo "changed=true" >> $GITHUB_OUTPUT
+            echo "Changes detected compared to latest release"
+          fi
+
+      # A cache key cannot be overwritten, so each run saves under its own key; the restore takes the newest.
+      - name: Save change number for the next run
+        if: steps.check_changes.outputs.changed == 'false'
+        uses: actions/cache/save@v6
+        with:
+          path: /tmp/carry
+          key: pics-change-number-${{ steps.latest.outputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Create release with data file
+        id: release
         if: steps.check_changes.outputs.changed == 'true'
+        timeout-minutes: 20
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -177,13 +262,108 @@ jobs:
           \`\`\`
           EOF
 
-          # Create release and upload JSON file
-          gh release create "$RELEASE_TAG" \
-            --title "$RELEASE_NAME" \
-            --notes-file release_notes.md \
-            output/pics_depot_mappings.json
+          # Each call gets 3 tries, 5 s apart; the step fails after the third.
+          retry() {
+            for attempt in 1 2 3; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                return 1
+              fi
+              sleep 5
+            done
+          }
+          # A try whose answer was lost may already have made the draft, so a retry looks for it before making one.
+          # A failed lookup fails the try: read as "no draft", it would make a second release.
+          create_draft() {
+            count=$(timeout 30 gh release list --limit 5000 --json tagName -q "map(select(.tagName == \"$RELEASE_TAG\")) | length") || return 1
+            if [ "$count" -gt 0 ]; then
+              return 0
+            fi
+            timeout 30 gh release create "$RELEASE_TAG" --draft --title "$RELEASE_NAME" --notes-file release_notes.md
+          }
+          # Deletes only this workflow's drafts for this tag by release ID, so a published release sharing the tag
+          # or a draft created by a person is never deleted.
+          delete_draft() {
+            local releases_file ids id failed=0
+            releases_file="$RUNNER_TEMP/releases.json"
+            timeout 30 gh api --paginate "repos/${{ github.repository }}/releases?per_page=100" > "$releases_file" || { rm -f "$releases_file"; return 1; }
+            ids=$(jq -s -r --arg tag "$RELEASE_TAG" 'add // [] | .[] | select(.tag_name == $tag and .draft and .author.login == "github-actions[bot]") | .id' "$releases_file") || { rm -f "$releases_file"; return 1; }
+            rm -f "$releases_file"
+            for id in $ids; do
+              if ! timeout 30 gh api --method DELETE "repos/${{ github.repository }}/releases/$id"; then
+                failed=1
+              fi
+            done
+            [ "$failed" -eq 0 ]
+          }
+          # A publish whose answer was lost or timed out may already have made the release public, so after a failed
+          # edit the release is read back and treated as published only when isDraft is literally "false".
+          publish() {
+            local is_draft
+            if timeout 30 gh release edit "$RELEASE_TAG" --draft=false; then
+              return 0
+            fi
+            is_draft=$(timeout 30 gh release view "$RELEASE_TAG" --json isDraft -q '.isDraft') || return 1
+            [ "$is_draft" == "false" ]
+          }
+
+          # The release stays a draft until its file is uploaded: releases/latest and the lookups above skip drafts.
+          # A draft no try could publish is deleted before the step fails, since the cleanup step only runs after a publish.
+          if ! { retry create_draft &&
+            retry timeout 180 gh release upload "$RELEASE_TAG" output/pics_depot_mappings.json --clobber &&
+            retry publish; }; then
+            if ! retry delete_draft; then
+              echo "::warning::Could not delete draft release $RELEASE_TAG"
+            fi
+            exit 1
+          fi
 
           echo "Created release: $RELEASE_TAG"
+
+      - name: Delete old releases
+        if: steps.check_changes.outputs.changed == 'true'
+        timeout-minutes: 10
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Consumers download releases/latest, so only the newest 50 are kept. Deleting a draft by ID
+          # costs 1 API call (plus paginated list calls), and deleting a published release by tag costs
+          # about 3 API calls, so at most 50 drafts and 100 old releases go per run, about 350 calls plus
+          # listing calls, under the token's limit of 1,000 calls an hour.
+          # The new release is already published, so a failure here warns instead of failing the run.
+
+          # A run canceled or failed while publishing can leave its draft. The concurrency group runs one run of
+          # this workflow at a time, so no draft is still being published. Only this workflow's own drafts
+          # matching the release tag format are deleted, and they are deleted by ID so a draft sharing a
+          # published release's tag never touches the published release.
+          releases_file="$RUNNER_TEMP/releases.json"
+          if gh api --paginate "repos/${{ github.repository }}/releases?per_page=100" > "$releases_file" &&
+            DRAFT_IDS=$(jq -s -r 'add // [] | [.[] | select(.draft and (.author.login == "github-actions[bot]") and ((.tag_name // "") | test("^v[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}-[0-9]{6}$")))][0:50][].id' "$releases_file"); then
+            for id in $DRAFT_IDS; do
+              # A draft has no git tag yet, so there is no tag to clean up.
+              if ! gh api --method DELETE "repos/${{ github.repository }}/releases/$id"; then
+                echo "::warning::Could not delete draft release $id"
+              fi
+              sleep 1
+            done
+          else
+            echo "::warning::Could not list releases; leftover drafts were not deleted"
+          fi
+          rm -f "$releases_file"
+
+          if ! OLD_TAGS=$(gh release list --limit 5000 --exclude-drafts --json tagName -q '.[50:150][].tagName'); then
+            echo "::warning::Could not list releases; old releases were not deleted"
+            exit 0
+          fi
+          for tag in $OLD_TAGS; do
+            if ! gh release delete "$tag" --yes --cleanup-tag; then
+              echo "::warning::Could not delete release $tag"
+            fi
+            sleep 1
+          done
 
       - name: Create update summary
         if: always()
@@ -191,7 +371,9 @@ jobs:
           echo "## PICS Data Update Summary" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
 
-          if [ -f output/pics_depot_mappings.json ]; then
+          # output/ holds the seed release's file until the collector overwrites it, so its figures are this run's
+          # only when the change check ran: that needs the collector and the shrink guard to have passed.
+          if [ "${{ steps.check_changes.outcome }}" == "success" ]; then
             TOTAL_MAPPINGS=$(jq -r '.metadata.totalMappings' output/pics_depot_mappings.json)
             LAST_UPDATED=$(jq -r '.metadata.lastUpdated' output/pics_depot_mappings.json)
             LAST_CHANGE=$(jq -r '.metadata.lastChangeNumber' output/pics_depot_mappings.json)
@@ -199,7 +381,7 @@ jobs:
             echo "- **Total Mappings**: $TOTAL_MAPPINGS" >> $GITHUB_STEP_SUMMARY
             echo "- **Last Updated**: $LAST_UPDATED" >> $GITHUB_STEP_SUMMARY
             echo "- **Last Change Number**: $LAST_CHANGE" >> $GITHUB_STEP_SUMMARY
-            echo "- **Changes Committed**: ${{ steps.check_changes.outputs.changed }}" >> $GITHUB_STEP_SUMMARY
+            echo "- **Changes Committed**: ${{ steps.release.outcome == 'success' }}" >> $GITHUB_STEP_SUMMARY
           else
-            echo "❌ PICS data file not found" >> $GITHUB_STEP_SUMMARY
+            echo "❌ Nothing was published: the run failed before its map passed the checks" >> $GITHUB_STEP_SUMMARY
           fi

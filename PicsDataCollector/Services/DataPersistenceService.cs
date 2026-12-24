@@ -7,6 +7,12 @@ public class DataPersistenceService
 {
     private readonly string _outputFilePath;
 
+    // Unindented: readers parse JSON, not lines, and indentation added about 80 MB to a full map.
+    private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
     public DataPersistenceService(string? outputFilePath = null)
     {
         if (!string.IsNullOrWhiteSpace(outputFilePath))
@@ -24,35 +30,26 @@ public class DataPersistenceService
 
     public async Task<(PicsJsonData? data, uint lastChangeNumber)> LoadExistingDataAsync()
     {
-        try
+        if (!File.Exists(_outputFilePath))
         {
-            if (!File.Exists(_outputFilePath))
-            {
-                Console.WriteLine($"No existing data file found at: {_outputFilePath}");
-                return (null, 0);
-            }
-
-            var json = await File.ReadAllTextAsync(_outputFilePath);
-            var data = JsonSerializer.Deserialize<PicsJsonData>(json, new JsonSerializerOptions
-            {
-                PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-            });
-
-            var lastChangeNumber = data?.Metadata?.LastChangeNumber ?? 0;
-
-            if (data?.DepotMappings != null)
-            {
-                Console.WriteLine($"Loaded {data.Metadata?.TotalMappings ?? 0} existing mappings from {_outputFilePath}");
-                Console.WriteLine($"Last change number: {lastChangeNumber}");
-            }
-
-            return (data, lastChangeNumber);
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"Warning: Failed to load existing data: {ex.Message}");
+            Console.WriteLine($"No existing data file found at: {_outputFilePath}");
             return (null, 0);
         }
+
+        // A seed that exists but does not parse throws: treating it as missing would start a full scan
+        // from change number 0 and publish its result over the last good map.
+        string json = await File.ReadAllTextAsync(_outputFilePath);
+        PicsJsonData? loaded = JsonSerializer.Deserialize<PicsJsonData>(json, JsonOptions);
+
+        uint lastChangeNumber = loaded?.Metadata?.LastChangeNumber ?? 0;
+
+        if (loaded?.DepotMappings != null)
+        {
+            Console.WriteLine($"Loaded {loaded.Metadata?.TotalMappings ?? 0} existing mappings from {_outputFilePath}");
+            Console.WriteLine($"Last change number: {lastChangeNumber}");
+        }
+
+        return (loaded, lastChangeNumber);
     }
 
     public async Task SaveToJsonAsync(
@@ -62,8 +59,9 @@ public class DataPersistenceService
         Dictionary<uint, uint>? depotOwners = null,
         Dictionary<uint, string>? appTypes = null,
         Dictionary<uint, string>? appHeaderImages = null,
-        string apiVersion = "PICS",
-        Dictionary<uint, List<PicsDepotRelationship>>? depotRelationships = null)
+        Dictionary<uint, List<PicsDepotRelationship>>? depotRelationships = null,
+        Dictionary<uint, DateTime>? depotDiscoveredAt = null,
+        List<uint>? pendingAppIds = null)
     {
         Console.WriteLine();
         Console.WriteLine("Saving to JSON...");
@@ -75,16 +73,11 @@ public class DataPersistenceService
             depotOwners,
             appTypes,
             appHeaderImages,
-            apiVersion,
-            depotRelationships);
+            depotRelationships,
+            depotDiscoveredAt,
+            pendingAppIds);
 
-        var jsonOptions = new JsonSerializerOptions
-        {
-            WriteIndented = true,
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-        };
-
-        var jsonContent = JsonSerializer.Serialize(picsData, jsonOptions);
+        string jsonContent = JsonSerializer.Serialize(picsData, JsonOptions);
 
         // Ensure directory exists
         var directory = Path.GetDirectoryName(_outputFilePath);
@@ -93,10 +86,35 @@ public class DataPersistenceService
             Directory.CreateDirectory(directory);
         }
 
-        await File.WriteAllTextAsync(_outputFilePath, jsonContent);
+        // The load reads this same path, so a run killed mid-write must never leave a cut-short file there.
+        string tempPath = _outputFilePath + ".tmp";
+        await File.WriteAllTextAsync(tempPath, jsonContent);
+        File.Move(tempPath, _outputFilePath, overwrite: true);
 
         Console.WriteLine($"Saved to {_outputFilePath}");
         Console.WriteLine($"Total mappings: {picsData.Metadata!.TotalMappings}");
+    }
+
+    // Copies the scan's state out of its concurrent collections and saves it.
+    internal Task SaveMappingsAsync(
+        DepotMappingService mappingService,
+        uint lastChangeNumber,
+        Dictionary<uint, DateTime> depotDiscoveredAt,
+        List<uint> pendingAppIds)
+    {
+        Dictionary<uint, List<PicsDepotRelationship>> depotRelationships = mappingService.DepotRelationships.ToDictionary(
+            (KeyValuePair<uint, Dictionary<uint, PicsDepotRelationship>> depot) => depot.Key,
+            (KeyValuePair<uint, Dictionary<uint, PicsDepotRelationship>> depot) => depot.Value.Values.ToList());
+        return SaveToJsonAsync(
+            new Dictionary<uint, HashSet<uint>>(mappingService.DepotMappings),
+            new Dictionary<uint, string>(mappingService.AppNames),
+            lastChangeNumber,
+            new Dictionary<uint, uint>(mappingService.DepotOwners),
+            new Dictionary<uint, string>(mappingService.AppTypes),
+            new Dictionary<uint, string>(mappingService.AppHeaderImages),
+            depotRelationships,
+            depotDiscoveredAt,
+            pendingAppIds);
     }
 
     public PicsJsonData BuildPicsData(
@@ -106,18 +124,21 @@ public class DataPersistenceService
         Dictionary<uint, uint>? depotOwners = null,
         Dictionary<uint, string>? appTypes = null,
         Dictionary<uint, string>? appHeaderImages = null,
-        string apiVersion = "PICS",
-        Dictionary<uint, List<PicsDepotRelationship>>? depotRelationships = null)
+        Dictionary<uint, List<PicsDepotRelationship>>? depotRelationships = null,
+        Dictionary<uint, DateTime>? depotDiscoveredAt = null,
+        List<uint>? pendingAppIds = null)
     {
+        DateTime writtenAt = DateTime.UtcNow;
         var picsData = new PicsJsonData
         {
             Metadata = new PicsMetadata
             {
-                LastUpdated = DateTime.UtcNow,
+                LastUpdated = writtenAt,
                 TotalMappings = depotMappings.Sum(kvp => kvp.Value.Count),
                 Version = "1.1",
-                NextUpdateDue = DateTime.UtcNow.AddDays(2),
-                LastChangeNumber = lastChangeNumber
+                NextUpdateDue = writtenAt.AddDays(2),
+                LastChangeNumber = lastChangeNumber,
+                PendingAppIds = pendingAppIds ?? []
             },
             DepotMappings = new Dictionary<string, PicsDepotMapping>()
         };
@@ -132,8 +153,10 @@ public class DataPersistenceService
             if (depotOwners != null && depotOwners.TryGetValue(depotId, out var ownerAppId) && appIds.Contains(ownerAppId))
             {
                 ownerId = ownerAppId;
+                // The owner keeps index 0 and the other apps follow in ID order, so the list depends only on
+                // its entries and not on the order Steam answered.
                 appIdsList.Add(ownerAppId);
-                appIdsList.AddRange(appIds.Where(id => id != ownerAppId));
+                appIdsList.AddRange(appIds.Where(id => id != ownerAppId).OrderBy(id => id));
             }
             else
             {
@@ -148,15 +171,22 @@ public class DataPersistenceService
                 appTypes != null && appTypes.TryGetValue(appId, out var type) ? type : "unknown"
             ).ToList();
 
-            var appHeaderImagesList = appIdsList.Select(appId =>
-                appHeaderImages != null && appHeaderImages.TryGetValue(appId, out var picsUrl)
+            // "" marks an app whose link the check did not accept; the list keeps one entry per app ID.
+            List<string> appHeaderImagesList = appIdsList.Select(appId =>
+                appHeaderImages != null && appHeaderImages.TryGetValue(appId, out string? picsUrl)
                     ? picsUrl
-                    : $"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{appId}/header.jpg"
+                    : ""
             ).ToList();
 
-            var source = apiVersion == "PICS" ? "SteamKit2-PICS" : $"SteamKit2-PICS-{apiVersion}";
             List<PicsDepotRelationship>? relationships = null;
             depotRelationships?.TryGetValue(depotId, out relationships);
+            // The relationships come from a hash table whose order shifts between runs, so they are written by source app.
+            relationships = relationships?.OrderBy((PicsDepotRelationship relationship) => relationship.SourceAppId).ToList();
+
+            // A depot the seed already listed keeps its first-seen time, so only new depots change it.
+            DateTime discoveredAt = depotDiscoveredAt != null && depotDiscoveredAt.TryGetValue(depotId, out DateTime seenAt)
+                ? seenAt
+                : writtenAt;
 
             picsData.DepotMappings[depotId.ToString()] = new PicsDepotMapping
             {
@@ -166,15 +196,14 @@ public class DataPersistenceService
                 AppTypes = appTypesList,
                 AppHeaderImages = appHeaderImagesList,
                 Relationships = relationships,
-                Source = source,
-                DiscoveredAt = DateTime.UtcNow
+                DiscoveredAt = discoveredAt
             };
         }
 
         return picsData;
     }
 
-    public (Dictionary<uint, HashSet<uint>> depotMappings, Dictionary<uint, string> appNames, Dictionary<uint, uint> depotOwners, Dictionary<uint, string> appTypes, Dictionary<uint, string> appHeaderImages, Dictionary<uint, List<PicsDepotRelationship>> relationships) ExtractMappingsFromData(PicsJsonData? data)
+    public (Dictionary<uint, HashSet<uint>> depotMappings, Dictionary<uint, string> appNames, Dictionary<uint, uint> depotOwners, Dictionary<uint, string> appTypes, Dictionary<uint, string> appHeaderImages, Dictionary<uint, List<PicsDepotRelationship>> relationships, Dictionary<uint, DateTime> discoveredAt, List<uint> pendingAppIds) ExtractMappingsFromData(PicsJsonData? data)
     {
         var depotMappings = new Dictionary<uint, HashSet<uint>>();
         var appNames = new Dictionary<uint, string>();
@@ -182,15 +211,18 @@ public class DataPersistenceService
         var appTypes = new Dictionary<uint, string>();
         var appHeaderImages = new Dictionary<uint, string>();
         var relationships = new Dictionary<uint, List<PicsDepotRelationship>>();
+        var discoveredAt = new Dictionary<uint, DateTime>();
+        // A file older than the field has no pendingAppIds and loads with none.
+        List<uint> pendingAppIds = data?.Metadata?.PendingAppIds ?? [];
 
         if (data?.DepotMappings == null)
         {
-            return (depotMappings, appNames, depotOwners, appTypes, appHeaderImages, relationships);
+            return (depotMappings, appNames, depotOwners, appTypes, appHeaderImages, relationships, discoveredAt, pendingAppIds);
         }
 
         foreach (var (depotIdStr, mapping) in data.DepotMappings)
         {
-            if (!uint.TryParse(depotIdStr, out var depotId))
+            if (!uint.TryParse(depotIdStr, out uint depotId) || depotId == 0)
                 continue;
 
             var set = new HashSet<uint>();
@@ -227,12 +259,15 @@ public class DataPersistenceService
                 }
             }
 
-            // Extract header images if available
+            // Extract header images if available. An unchecked "" is left out, so this run checks that app again.
             if (mapping.AppHeaderImages != null && mapping.AppIds != null)
             {
                 for (int i = 0; i < Math.Min(mapping.AppIds.Count, mapping.AppHeaderImages.Count); i++)
                 {
-                    appHeaderImages.TryAdd(mapping.AppIds[i], mapping.AppHeaderImages[i]);
+                    if (!string.IsNullOrEmpty(mapping.AppHeaderImages[i]))
+                    {
+                        appHeaderImages.TryAdd(mapping.AppIds[i], mapping.AppHeaderImages[i]);
+                    }
                 }
             }
 
@@ -240,8 +275,14 @@ public class DataPersistenceService
             {
                 relationships[depotId] = mapping.Relationships;
             }
+
+            // A hand-written or older file can omit discoveredAt; such a depot gets the next write time.
+            if (mapping.DiscoveredAt != default)
+            {
+                discoveredAt[depotId] = mapping.DiscoveredAt;
+            }
         }
 
-        return (depotMappings, appNames, depotOwners, appTypes, appHeaderImages, relationships);
+        return (depotMappings, appNames, depotOwners, appTypes, appHeaderImages, relationships, discoveredAt, pendingAppIds);
     }
 }

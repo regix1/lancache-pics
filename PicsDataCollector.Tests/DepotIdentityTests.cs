@@ -2,11 +2,19 @@ using PicsDataCollector.Models;
 using PicsDataCollector.Services;
 using SteamKit2;
 using Xunit;
+using static PicsDataCollector.Tests.SeedText;
 
 namespace PicsDataCollector.Tests;
 
-public sealed class DepotIdentityTests
+public sealed class DepotIdentityTests : IDisposable
 {
+    private readonly string _folder = Directory.CreateTempSubdirectory().FullName;
+
+    public void Dispose()
+    {
+        Directory.Delete(_folder, recursive: true);
+    }
+
     [Fact]
     public void VtolDlcDepot_UsesDlcAppForManifestAndLicense()
     {
@@ -267,6 +275,83 @@ public sealed class DepotIdentityTests
         Assert.Equal(333u, sharedOwner);
     }
 
+    [Theory]
+    [InlineData("tool", 100u)]
+    [InlineData("application", 100u)]
+    [InlineData("unknown", 100u)]
+    [InlineData("dlc", 200u)]
+    [InlineData("music", 200u)]
+    [InlineData("game", 200u)]
+    public void OwnerSelection_SingleGameNamesDepotUnlessDefiningAppIsGameDlcOrMusic(string definingType, uint expectedOwner)
+    {
+        var types = new Dictionary<uint, string>
+        {
+            [100] = "game",
+            [200] = definingType
+        };
+        PicsDepotRelationship relationship = DepotIdentity.CreateRelationship(100, 101, 200, null, true);
+
+        uint owner = DepotIdentity.SelectOwnerId([relationship], types);
+
+        Assert.Equal(expectedOwner, owner);
+        Assert.Equal(200u, relationship.ManifestAppId);
+        Assert.Equal(200u, relationship.LicenseAppId);
+    }
+
+    [Fact]
+    public void OwnerSelection_ToolWithTwoGames_KeepsTheTool()
+    {
+        var types = new Dictionary<uint, string>
+        {
+            [100] = "game",
+            [101] = "game",
+            [200] = "tool"
+        };
+        List<PicsDepotRelationship> relationships =
+        [
+            DepotIdentity.CreateRelationship(100, 201, 200, null, true),
+            DepotIdentity.CreateRelationship(101, 201, 200, null, true)
+        ];
+
+        uint owner = DepotIdentity.SelectOwnerId(relationships, types);
+
+        Assert.Equal(200u, owner);
+    }
+
+    [Fact]
+    public void OwnerSelection_MissingDefiningTypeWithOneGame_UsesTheGame()
+    {
+        var types = new Dictionary<uint, string>
+        {
+            [100] = "game"
+        };
+        PicsDepotRelationship relationship = DepotIdentity.CreateRelationship(100, 101, 200, null, true);
+
+        uint owner = DepotIdentity.SelectOwnerId([relationship], types);
+
+        Assert.Equal(100u, owner);
+        Assert.Equal(200u, relationship.ManifestAppId);
+        Assert.Equal(200u, relationship.LicenseAppId);
+    }
+
+    [Fact]
+    public void RebuildDerivedOwners_KeepsDefiningAppInDepotAppIds()
+    {
+        var service = new DepotMappingService(new SteamConnectionService());
+        service.LoadExistingMappings(
+            new Dictionary<uint, HashSet<uint>> { [467081] = [339910] },
+            new Dictionary<uint, string> { [339910] = "Game", [467080] = "Tool" },
+            types: new Dictionary<uint, string> { [339910] = "game", [467080] = "unknown" },
+            relationships: new Dictionary<uint, List<PicsDepotRelationship>>
+            {
+                [467081] = [DepotIdentity.CreateRelationship(339910, 467081, 467080, null, true)]
+            });
+
+        Assert.Contains(467080u, service.DepotMappings[467081]);
+        Assert.Contains(339910u, service.DepotMappings[467081]);
+        Assert.Equal(339910u, service.DepotOwners[467081]);
+    }
+
     [Fact]
     public void HasPublicManifest_ReadsGidAndLegacyValues()
     {
@@ -330,14 +415,14 @@ public sealed class DepotIdentityTests
     }
 
     [Fact]
-    public void Schema11_RoundTripsRelationships_AndV1JsonStillLoads()
+    public async Task Schema11_RoundTripsRelationships_AndV1JsonStillLoads()
     {
         var service = new DepotMappingService(new SteamConnectionService());
         service.ProcessAppDepots(667970, VtolGame(listsDlcDepot: true));
         service.ProcessAppDepots(1770480, VtolDlc());
         service.RebuildDerivedOwners();
 
-        var persistence = new DataPersistenceService(Path.GetTempFileName());
+        var persistence = new DataPersistenceService(Path.Combine(_folder, "out.json"));
         var data = persistence.BuildPicsData(
             service.DepotMappings.ToDictionary(kvp => kvp.Key, kvp => kvp.Value),
             service.AppNames.ToDictionary(kvp => kvp.Key, kvp => kvp.Value),
@@ -369,16 +454,17 @@ public sealed class DepotIdentityTests
               }
             }
             """;
-        var extracted = persistence.ExtractMappingsFromData(DeserializeV1(v1Json));
+        (_, _, Dictionary<uint, uint> depotOwners, _, _, Dictionary<uint, List<PicsDepotRelationship>> relationships, _, _) =
+            persistence.ExtractMappingsFromData(await LoadJsonAsync(v1Json));
 
-        Assert.Equal(70u, extracted.depotOwners[70]);
-        Assert.Empty(extracted.relationships);
+        Assert.Equal(70u, depotOwners[70]);
+        Assert.Empty(relationships);
     }
 
     [Fact]
-    public void V1MappingWithoutOwnerId_LeavesOwnerUnset()
+    public async Task V1MappingWithoutOwnerId_LeavesOwnerUnset()
     {
-        var persistence = new DataPersistenceService(Path.GetTempFileName());
+        var persistence = new DataPersistenceService(Path.Combine(_folder, "out.json"));
         var v1Json = """
             {
               "metadata": { "version": "1.0", "lastChangeNumber": 3 },
@@ -392,16 +478,17 @@ public sealed class DepotIdentityTests
             }
             """;
 
-        var extracted = persistence.ExtractMappingsFromData(DeserializeV1(v1Json));
+        (Dictionary<uint, HashSet<uint>> depotMappings, _, Dictionary<uint, uint> depotOwners, _, _, _, _, _) =
+            persistence.ExtractMappingsFromData(await LoadJsonAsync(v1Json));
 
-        Assert.Empty(extracted.depotOwners);
-        Assert.Contains(667970u, extracted.depotMappings[1770480]);
+        Assert.Empty(depotOwners);
+        Assert.Contains(667970u, depotMappings[1770480]);
     }
 
     [Fact]
     public void OwnerOutsideAppIds_IsNotAddedToThePublishedLists()
     {
-        var persistence = new DataPersistenceService(Path.GetTempFileName());
+        var persistence = new DataPersistenceService(Path.Combine(_folder, "out.json"));
 
         var data = persistence.BuildPicsData(
             new Dictionary<uint, HashSet<uint>> { [1770480] = [1770480] },
@@ -417,13 +504,6 @@ public sealed class DepotIdentityTests
         Assert.Single(mapping.AppNames!);
         Assert.Single(mapping.AppTypes!);
         Assert.Single(mapping.AppHeaderImages!);
-    }
-
-    private static PicsJsonData? DeserializeV1(string json)
-    {
-        return System.Text.Json.JsonSerializer.Deserialize<PicsJsonData>(
-            json,
-            new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
     }
 
     private static KeyValue VtolGame(bool listsDlcDepot)

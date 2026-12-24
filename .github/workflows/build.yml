@@ -10,14 +10,15 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Setup .NET
-      uses: actions/setup-dotnet@v4
+      uses: actions/setup-dotnet@v6
       with:
-        dotnet-version: 8.0.x
+        dotnet-version: 10.0.x
 
     - name: Restore dependencies
       run: dotnet restore lancache-pics.sln
@@ -28,6 +29,12 @@ jobs:
     - name: Test
       run: dotnet test lancache-pics.sln --configuration Release --no-build
 
+    - name: Test the update workflow
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y jq gawk
+        bash PicsDataCollector.Tests/Workflow/update-pics-data-tests.sh
+
     - name: Build summary
       run: |
         echo "## Build Summary" >> $GITHUB_STEP_SUMMARY
@@ -36,4 +43,4 @@ jobs:
         echo "" >> $GITHUB_STEP_SUMMARY
         echo "### Project Details" >> $GITHUB_STEP_SUMMARY
         echo "- **Configuration**: Release" >> $GITHUB_STEP_SUMMARY
-        echo "- **.NET Version**: 8.0.x" >> $GITHUB_STEP_SUMMARY
+        echo "- **.NET Version**: 10.0.x" >> $GITHUB_STEP_SUMMARY

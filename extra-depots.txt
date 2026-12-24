@@ -1,0 +1,6 @@
+# Depots whose apps are missing from IStoreService/GetAppList, so a normal
+# run never asks Steam about them. Each run resolves these from the apps
+# next to them (depot - 1, depot, depot - 2). One depot ID per line.
+
+# Fall Guys (1097150)
+1097151

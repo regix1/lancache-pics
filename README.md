@@ -25,7 +25,8 @@ Or visit the [latest release](https://github.com/regix1/lancache-pics/releases/l
     "totalMappings": 299599,
     "version": "1.1",
     "nextUpdateDue": "2025-10-07T14:47:46Z",
-    "lastChangeNumber": 31491124
+    "lastChangeNumber": 31491124,
+    "pendingAppIds": []
   },
   "depotMappings": {
     "1": {
@@ -33,7 +34,7 @@ Or visit the [latest release](https://github.com/regix1/lancache-pics/releases/l
       "appIds": [70],
       "appNames": ["Half-Life"],
       "appTypes": ["game"],
-      "appHeaderImages": ["https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/70/header.jpg"],
+      "appHeaderImages": ["https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/70/header.jpg"],
       "relationships": [
         {
           "sourceAppId": 70,
@@ -44,7 +45,6 @@ Or visit the [latest release](https://github.com/regix1/lancache-pics/releases/l
           "licenseAppId": 70
         }
       ],
-      "source": "SteamKit2-PICS",
       "discoveredAt": "2025-10-05T14:47:46Z"
     }
   }
@@ -53,16 +53,17 @@ Or visit the [latest release](https://github.com/regix1/lancache-pics/releases/l
 
 ### Fields
 
+The file is written without indentation; the example above is indented for reading.
+
 | Field | Description |
 |-------|-------------|
-| `ownerId` | Deterministic owner: explicit `depotfromapp`, else a game source, else a stable AppID |
+| `ownerId` | Deterministic owner: the app in `depotfromapp`, or the only game that uses the depot when that app is not a game, DLC or music. Without `depotfromapp`: a game source, else a stable AppID |
 | `appIds` | All apps that reference this depot. The owner is listed first |
 | `appNames` | Corresponding app names |
-| `appTypes` | App types: `game`, `dlc`, `demo`, `software`, `video`, `hardware` |
-| `appHeaderImages` | Steam CDN header image URLs for each app |
+| `appTypes` | App types: `game`, `dlc`, `application`, `demo`, `music`, `tool`, `beta`, `config`, `unknown` |
+| `appHeaderImages` | Header image URL for each app: the link from PICS, or the plain `header.jpg` link when it passed the size check, else `""`. A run checks the apps without a link, and up to 5,000 plain links carried over from the last map. It does not check a link with a hash folder |
 | `relationships` | Schema 1.1 per-source identities. Absent on v1 files |
-| `source` | Data source identifier |
-| `discoveredAt` | Timestamp when the depot mapping was first collected |
+| `discoveredAt` | First time the collector wrote this depot (UTC); depots already in the map when this format started keep the time of that map's last save |
 
 `relationships[]` fields:
 
@@ -87,9 +88,10 @@ heal on the next update without a `--full` rebuild.
 | Field | Description |
 |-------|-------------|
 | `lastUpdated` | When the dataset was last updated |
-| `totalMappings` | Number of depot mappings in the file |
+| `totalMappings` | Number of depot and app pairs in the file: an app counts once for each depot that lists it |
 | `lastChangeNumber` | PICS change number for incremental tracking |
-| `nextUpdateDue` | Scheduled next update time |
+| `nextUpdateDue` | Always two days after `lastUpdated`. It is not a schedule |
+| `pendingAppIds` | Apps a run could not fetch; the next run retries them. `[]` when none |
 
 ## How It Works
 
@@ -97,8 +99,8 @@ The collector connects to Steam anonymously via SteamKit2 and queries the PICS p
 
 ### Collection Process
 
-1. **App list retrieval** - Fetches the complete Steam app list via `ISteamApps/GetAppList/v2` (no API key needed), falling back to `IStoreService/GetAppList/v1` (requires API key)
-2. **PICS enumeration** - Queries `PICSGetProductInfo` in batches of 200 apps with 150ms delay between batches
+1. **App list retrieval** - Fetches the complete Steam app list via `IStoreService/GetAppList/v1`, which needs a Steam API key. Each page is tried 3 times
+2. **PICS enumeration** - Queries `PICSGetProductInfo` in batches of 500 apps, one batch at a time. After about 40,000 apps in one anonymous session, Steam keeps answering but leaves out every app's depots, so the collector logs in again every 25,000 apps, and again when a batch and Counter-Strike 2 (app 730) both come back without depots. A batch is tried 3 times. When it still fails and Counter-Strike 2 answers, the collector asks again in smaller parts and leaves out only the apps that Steam cannot answer for. The fetch stops when Counter-Strike 2 does not answer either, or at the next failure after 20 such apps. An incremental run that started from a map with depots also sends no new request after 35 minutes. It saves what it has and carries the other apps forward in `pendingAppIds`. A full run, or a run whose starting map held no depots, saves nothing when it did not reach every app; a left-out app does not count as not reached
 3. **Data extraction** - For each app, extracts depot IDs, depot ownership (`depotfromapp`), app type, app name, and header image URL from PICS KeyValue data
 4. **DLC discovery** - Reads `listofdlc` from both `common` and `extended` so DLC is found whichever section Steam used
 5. **Output** - Writes `pics_depot_mappings.json` to `output/` and uploads to GitHub Releases
@@ -108,9 +110,13 @@ The collector connects to Steam anonymously via SteamKit2 and queries the PICS p
 | Mode | Schedule | Description |
 |------|----------|-------------|
 | **Incremental** | Every hour | Fetches only changes since last `lastChangeNumber` |
-| **Full** | Sundays at 04:00 UTC | Rebuilds the entire dataset from all active apps |
+| **Full** | Sundays at 04:30 UTC | Rebuilds the entire dataset from all active apps, plus every app the latest release knew. Keeps what that release knew of an app that Steam cannot answer for |
 
-Only creates a new release when the data has actually changed (SHA-256 hash comparison against the latest release).
+An incremental run starts from the latest release's file. A run whose depot data matches that release publishes nothing; its change number and pending apps are kept in the Actions cache, and the next run applies them on top of the same release's file. An incremental run only adds depots: a depot that an app no longer lists stays under that app, and can keep its old owner, until the next full run. A full run rebuilds every mapping. It takes the app IDs from the latest release, so delisted games that Steam's app list leaves out are still asked about, and it keeps what that release knew of an app that Steam cannot answer for.
+
+The workflow refuses to publish a map with more than 5% fewer depots than the latest release, or a first map with fewer than 200,000, since a short map means Steam cut the run off. It only creates a new release when the depot data differs from the latest release; the timestamps are left out of that comparison. After a new release, it deletes releases beyond the newest 50, at most 100 per run. It also deletes the drafts that its own earlier runs left behind, at most 50 per run, and never a person's draft. Download from `releases/latest`, which always points at the newest one.
+
+The workflow also passes `extra-depots.txt` to every run. It lists depots whose apps Steam leaves out of `IStoreService/GetAppList`, such as Fall Guys, so a normal run never asks about them. Add a depot there when a known game is missing from the map.
 
 ## Run Locally
 
@@ -118,7 +124,7 @@ Only creates a new release when the data has actually changed (SHA-256 hash comp
 git clone https://github.com/regix1/lancache-pics.git
 cd lancache-pics/PicsDataCollector
 
-# Optional: set Steam API key for app list fallback
+# Steam API key for the app list
 export STEAM_API_KEY="YOUR_KEY_HERE"
 
 dotnet run                                    # auto-detect mode
@@ -153,16 +159,16 @@ No arguments defaults to auto-detection: incremental if existing data is found, 
 ### Workflow Details
 
 - **Concurrency**: queued (does not cancel in-progress runs)
-- **Timeouts**: 60 minutes (incremental), 240 minutes (full)
-- **Change detection**: SHA-256 hash comparison against latest release asset
-- **Releases**: tagged `v{YYYY.MM.DD-HHmmss}`, only created when data changes
+- **Timeouts**: collector 60 minutes (incremental) or 240 minutes (full); publishing 20 minutes, with 180 seconds for each upload try and 30 seconds for each other GitHub call; cleanup 10 minutes, which never fails the run; checkout, setup, restore, build and download 10 minutes each
+- **Change detection**: SHA-256 of the depot data, without `metadata` and `discoveredAt`, compared against the latest release asset
+- **Releases**: tagged `v{YYYY.MM.DD-HHmmss}`, only created when data changes; the newest 50 are kept
 
 ## Technical Details
 
-- **Runtime**: .NET 8.0
-- **Steam connection**: Anonymous login via SteamKit2 (no credentials required for PICS data)
-- **Batch size**: 200 apps per PICS request, 150ms between batches
-- **Header images**: Resolves `header_image` from PICS `common` section, validates URLs against multiple Steam CDN domains (`shared.akamai.steamstatic.com`, `shared.fastly.steamstatic.com`) and picks the first that responds
+- **Runtime**: .NET 10.0
+- **Steam connection**: Anonymous login via SteamKit2 (no credentials required for PICS data), renewed every 25,000 apps
+- **Batch size**: 500 apps per PICS request, one batch at a time, 50ms between batches
+- **Header images**: Reads the `header_image` path from the PICS `common` section, English first and else the first other language, keeping its hash folder (`<hash>/header.jpg`). Newer games keep their picture only under that folder: the plain `header.jpg` link returns 404, a gray placeholder, or older art. Links use `shared.akamai.steamstatic.com` only. An app with no PICS link gets the plain link only when the picture server answers with at least 5,000 bytes; otherwise its entry is `""`. A plain link carried over from the last map goes when the server answers 404, 410 or fewer bytes, and stays when the server gives any other status or no answer. The whole check takes at most 5 minutes
 - **Dependencies**: [SteamKit2](https://github.com/SteamRE/SteamKit)
 
 ## Related Projects

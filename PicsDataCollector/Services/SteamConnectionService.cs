@@ -9,7 +9,6 @@ public class SteamConnectionService
     private readonly SteamUser _steamUser;
     private readonly SteamApps _steamApps;
 
-    private bool _isLoggedOn;
     private bool _isRunning;
     private TaskCompletionSource? _connectedTcs;
     private TaskCompletionSource? _loggedOnTcs;
@@ -21,15 +20,16 @@ public class SteamConnectionService
     private const int InitialRetryDelaySeconds = 2;
     private const int MaxRetryDelaySeconds = 30;
 
-    public SteamClient Client => _steamClient;
-    public CallbackManager CallbackManager => _callbackManager;
-    public SteamUser User => _steamUser;
     public SteamApps Apps => _steamApps;
-    public bool IsLoggedOn => _isLoggedOn;
 
     public SteamConnectionService()
+        : this(new SteamClient())
     {
-        _steamClient = new SteamClient();
+    }
+
+    internal SteamConnectionService(SteamClient steamClient)
+    {
+        _steamClient = steamClient;
         _callbackManager = new CallbackManager(_steamClient);
         _steamUser = _steamClient.GetHandler<SteamUser>()!;
         _steamApps = _steamClient.GetHandler<SteamApps>()!;
@@ -38,7 +38,6 @@ public class SteamConnectionService
         _callbackManager.Subscribe<SteamClient.ConnectedCallback>(OnConnected);
         _callbackManager.Subscribe<SteamClient.DisconnectedCallback>(OnDisconnected);
         _callbackManager.Subscribe<SteamUser.LoggedOnCallback>(OnLoggedOn);
-        _callbackManager.Subscribe<SteamUser.LoggedOffCallback>(OnLoggedOff);
     }
 
     public async Task ConnectAndLoginAsync()
@@ -66,14 +65,9 @@ public class SteamConnectionService
                     Console.WriteLine($"Connection attempt {attempt} failed: {ex.Message}");
                     Console.WriteLine($"Retrying in {totalDelay.TotalSeconds:F1} seconds... ({MaxRetries - attempt} attempts remaining)");
 
-                    // Reset state for next attempt
-                    StopCallbackLoop();
-                    if (_steamClient.IsConnected)
-                    {
-                        _steamClient.Disconnect();
-                    }
-
                     await Task.Delay(totalDelay);
+
+                    ResetConnectionState();
                 }
             }
         }
@@ -81,11 +75,35 @@ public class SteamConnectionService
         throw new Exception($"Failed to connect after {MaxRetries} attempts. Last error: {lastException?.Message}", lastException);
     }
 
+    // Steam stops sending depots to an anonymous session after about 40,000
+    // apps, so long runs log in again from time to time.
+    public async Task RenewSessionAsync()
+    {
+        Console.WriteLine("Starting a new Steam session...");
+        _steamUser.LogOff();
+        ResetConnectionState();
+        await ConnectAndLoginAsync();
+    }
+
+    private void ResetConnectionState()
+    {
+        // Reset state for next attempt. Disconnect runs even when IsConnected is false: a stalled
+        // encryption handshake leaves it false, and without this call the next Connect() posts the old
+        // connection's DisconnectedCallback after the new attempt's waits exist.
+        StopCallbackLoop();
+        _steamClient.Disconnect();
+
+        // Run what this attempt left queued (its DisconnectedCallback, a late ConnectedCallback or
+        // LoggedOnCallback) against this attempt's waits, before the next attempt creates its own.
+        while (_callbackManager.RunCallbacks())
+        {
+        }
+    }
+
     private async Task AttemptConnectAndLoginAsync()
     {
-        _connectedTcs = new TaskCompletionSource();
-        _loggedOnTcs = new TaskCompletionSource();
-        _isLoggedOn = false;
+        _connectedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _loggedOnTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         // Start callback processing loop
         StartCallbackLoop();
@@ -141,8 +159,11 @@ public class SteamConnectionService
         {
             _steamUser.LogOff();
             Task.Delay(1000).Wait();
-            _steamClient.Disconnect();
         }
+
+        // Unguarded: after a stalled handshake IsConnected is false while the connection's thread still runs,
+        // and on Linux that thread kept the process alive after Main returned.
+        _steamClient.Disconnect();
     }
 
     private void OnConnected(SteamClient.ConnectedCallback callback)
@@ -152,7 +173,6 @@ public class SteamConnectionService
 
     private void OnDisconnected(SteamClient.DisconnectedCallback callback)
     {
-        _isLoggedOn = false;
         if (!_connectedTcs?.Task.IsCompleted ?? false)
         {
             _connectedTcs?.TrySetException(new Exception("Disconnected during connect"));
@@ -167,18 +187,12 @@ public class SteamConnectionService
     {
         if (callback.Result == EResult.OK)
         {
-            _isLoggedOn = true;
             _loggedOnTcs?.TrySetResult();
         }
         else
         {
             _loggedOnTcs?.TrySetException(new Exception($"Logon failed: {callback.Result}"));
         }
-    }
-
-    private void OnLoggedOff(SteamUser.LoggedOffCallback callback)
-    {
-        _isLoggedOn = false;
     }
 
     private static async Task WaitForTaskWithTimeout(Task task, TimeSpan timeout)

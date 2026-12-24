@@ -29,7 +29,7 @@ class Program
         {
             foreach (var part in resolveDepotsArg.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
-                if (uint.TryParse(part, out uint depotId))
+                if (uint.TryParse(part, out uint depotId) && depotId != 0)
                 {
                     orphanDepotIds.Add(depotId);
                 }
@@ -55,7 +55,7 @@ class Program
                 if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith('#'))
                     continue;
 
-                if (uint.TryParse(trimmed, out uint depotId))
+                if (uint.TryParse(trimmed, out uint depotId) && depotId != 0)
                 {
                     orphanDepotIds.Add(depotId);
                 }
@@ -72,176 +72,185 @@ class Program
             Console.WriteLine($"Orphan depots to resolve: {orphanDepotIds.Count}");
         }
 
+        // Initialize services
+        var persistenceService = new DataPersistenceService();
+        var connectionService = new SteamConnectionService();
+        var enumerationService = new PicsEnumerationService(connectionService);
+        var mappingService = new DepotMappingService(connectionService);
+
         try
         {
-            // Initialize services
-            var persistenceService = new DataPersistenceService();
-            var connectionService = new SteamConnectionService();
-            var enumerationService = new PicsEnumerationService(connectionService);
-            var mappingService = new DepotMappingService(connectionService);
+            // Load existing data. A seed that exists but does not parse throws here, before Steam is contacted.
+            (Models.PicsJsonData? seed, uint seedChangeNumber) = await persistenceService.LoadExistingDataAsync();
+            (Dictionary<uint, HashSet<uint>> depotMappings, Dictionary<uint, string> appNames, Dictionary<uint, uint> depotOwners, Dictionary<uint, string> appTypes, Dictionary<uint, string> headerImages, Dictionary<uint, List<Models.PicsDepotRelationship>> relationships, Dictionary<uint, DateTime> seedDiscoveredAt, List<uint> seedPendingAppIds) = persistenceService.ExtractMappingsFromData(seed);
 
-            // Load existing data if appropriate
             uint lastChangeNumber = 0;
+            bool seedHasDepots = depotMappings.Count > 0;
             if (incrementalOnly)
             {
                 Console.WriteLine("Mode: Incremental update");
-                var (data, changeNumber) = await persistenceService.LoadExistingDataAsync();
-                lastChangeNumber = changeNumber;
+                lastChangeNumber = seedChangeNumber;
 
-                if (data != null)
+                if (seed != null)
                 {
-                    var (depotMappings, appNames, depotOwners, appTypes, headerImages, relationships) = persistenceService.ExtractMappingsFromData(data);
                     mappingService.LoadExistingMappings(depotMappings, appNames, depotOwners, appTypes, headerImages, relationships);
                 }
             }
             else if (fullUpdate)
             {
                 Console.WriteLine("Mode: Full update");
+                // Steam leaves delisted games out of its app list, so a full run also asks about every app the
+                // last map knew, notes which apps had no picture link, and restores what that map knew of apps
+                // that Steam left out or refused a token for.
+                mappingService.NoteAppsWithoutHeaderImage(appNames, headerImages);
+            }
+            else if (seed != null)
+            {
+                // Auto-detect based on existing file
+                Console.WriteLine("Mode: Incremental update (auto-detected)");
+                lastChangeNumber = seedChangeNumber;
+                mappingService.LoadExistingMappings(depotMappings, appNames, depotOwners, appTypes, headerImages, relationships);
+                incrementalOnly = true;
             }
             else
             {
-                // Auto-detect based on existing file
-                var (data, changeNumber) = await persistenceService.LoadExistingDataAsync();
-                if (data != null)
-                {
-                    Console.WriteLine("Mode: Incremental update (auto-detected)");
-                    lastChangeNumber = changeNumber;
-                    var (depotMappings, appNames, depotOwners, appTypes, headerImages, relationships) = persistenceService.ExtractMappingsFromData(data);
-                    mappingService.LoadExistingMappings(depotMappings, appNames, depotOwners, appTypes, headerImages, relationships);
-                    incrementalOnly = true;
-                }
-                else
-                {
-                    Console.WriteLine("Mode: Full update (no existing data found)");
-                }
+                Console.WriteLine("Mode: Full update (no existing data found)");
             }
 
             Console.WriteLine();
 
-            // Start callback handling
-            bool isRunning = true;
-            var callbackTask = Task.Run(async () =>
-            {
-                while (isRunning)
-                {
-                    connectionService.CallbackManager.RunWaitCallbacks(TimeSpan.FromMilliseconds(100));
-                    await Task.Delay(10);
-                }
-            });
+            // An incremental run whose seed holds depots stops sending new Steam requests 35 minutes after connect starts.
+            using var runCts = incrementalOnly && seedHasDepots
+                ? new CancellationTokenSource(TimeSpan.FromMinutes(35))
+                : new CancellationTokenSource();
 
             // Connect to Steam
             await connectionService.ConnectAndLoginAsync();
 
-            // Pre-flight check: Verify change number status if doing incremental update
-            if (incrementalOnly && lastChangeNumber > 0)
-            {
-                Console.WriteLine("Pre-flight check: Verifying change number status...");
-                var incrementalService = new IncrementalUpdateService(connectionService, mappingService);
-                var status = await incrementalService.CheckChangeNumberStatusAsync(lastChangeNumber);
-
-                Console.WriteLine($"Change Number Status: {status}");
-
-                if (status.Status == ChangeNumberHealthStatus.Critical)
-                {
-                    Console.WriteLine();
-                    Console.WriteLine("⚠️  WARNING: Database is significantly out of date!");
-                    Console.WriteLine($"   You are {status.Delta:N0} changes behind.");
-                    Console.WriteLine($"   Steam may require a FULL update instead of incremental.");
-                    Console.WriteLine();
-                    Console.WriteLine("Recommendation: Run with --full to rebuild from scratch");
-                    Console.WriteLine("                or continue with incremental (may fall back to full)");
-                    Console.WriteLine();
-                }
-                else if (status.Status == ChangeNumberHealthStatus.Warning)
-                {
-                    Console.WriteLine();
-                    Console.WriteLine($"⚠️  Notice: Database is {status.Delta:N0} changes behind");
-                    Console.WriteLine($"   Incremental update should work, but may take longer");
-                    Console.WriteLine();
-                }
-            }
-
             Console.WriteLine();
 
-            // Enumerate app IDs
-            Console.WriteLine("Enumerating app IDs via PICS...");
-            var appIds = await enumerationService.EnumerateAllAppIdsAsync(incrementalOnly, lastChangeNumber);
-            Console.WriteLine($"Found {appIds.Count} app IDs to process");
-            Console.WriteLine();
+            (uint finalChangeNumber, List<uint> appIds) = await ReadAppListAsync(
+                enumerationService.GetCurrentChangeNumberAsync,
+                () => enumerationService.EnumerateAllAppIdsAsync(incrementalOnly, lastChangeNumber),
+                seedPendingAppIds,
+                appNames.Keys);
 
             // Build depot mappings (this collects app types from PICS)
-            await mappingService.BuildDepotIndexAsync(appIds);
+            DepotMappingService.FetchResult mainResult = await mappingService.BuildDepotIndexAsync(appIds, runCts.Token);
 
-            // Resolve orphan depots if requested
-            if (orphanDepotIds.Count > 0)
+            // A full run, or any run whose seed held no depots, saves a complete map or nothing; left-out apps do not block saving.
+            if (!CanSaveRun(incrementalOnly, seedHasDepots, mainResult.UnfetchedAppIds))
+            {
+                Console.WriteLine($"::error::{mainResult.UnfetchedAppIds.Count} apps were not fetched, so this run saves nothing");
+                return 1;
+            }
+
+            DepotMappingService.FetchResult orphanResult = new([], []);
+
+            // Resolve orphan depots if requested. Skipped when the main fetch left apps unfetched.
+            if (orphanDepotIds.Count > 0 && mainResult.UnfetchedAppIds.Count == 0)
             {
                 Console.WriteLine();
                 Console.WriteLine($"Resolving {orphanDepotIds.Count} orphan depots from delisted games...");
-                using var orphanCts = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-                int resolved = await mappingService.ResolveOrphanDepotsAsync(orphanDepotIds, orphanCts.Token);
-                Console.WriteLine($"Orphan depot resolution: {resolved} of {orphanDepotIds.Count} depots resolved");
+                using var orphanCts = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token);
+                orphanCts.CancelAfter(TimeSpan.FromMinutes(10));
+                orphanResult = await mappingService.ResolveOrphanDepotsAsync(orphanDepotIds, orphanCts.Token);
+                Console.WriteLine($"Orphan depot resolution: {orphanResult.UnfetchedAppIds.Count} follow-up apps not fetched");
                 Console.WriteLine();
             }
+            else if (orphanDepotIds.Count > 0)
+            {
+                Console.WriteLine($"Skipping orphan depot resolution: {mainResult.UnfetchedAppIds.Count} apps of the main fetch were not fetched");
+            }
 
-            // Validate header image URLs against CDN domains
+            if (!incrementalOnly)
+            {
+                List<uint> leftOutAppIds = mainResult.LeftOutAppIds.Union(orphanResult.LeftOutAppIds).ToList();
+                mappingService.RestoreLeftOutApps(leftOutAppIds, appNames, appTypes, headerImages, relationships);
+            }
+
+            List<uint> pendingAppIds = CombinePendingAppIds(mainResult, orphanResult);
+
             Console.WriteLine();
             Console.WriteLine("Validating header image URLs...");
             await mappingService.ValidateHeaderImagesAsync();
 
             // Save depot mappings to JSON (now includes app types and header images)
-            var depotMappingsDict = mappingService.DepotMappings.ToDictionary(
-                kvp => kvp.Key,
-                kvp => kvp.Value
-            );
-            var appNamesDict = mappingService.AppNames.ToDictionary(
-                kvp => kvp.Key,
-                kvp => kvp.Value
-            );
-            var depotOwnersDict = mappingService.DepotOwners.ToDictionary(
-                kvp => kvp.Key,
-                kvp => kvp.Value
-            );
+            await persistenceService.SaveMappingsAsync(mappingService, finalChangeNumber, seedDiscoveredAt, pendingAppIds);
 
-            // Get the final change number from enumeration service
-            var finalChangeNumber = await GetCurrentChangeNumberAsync(connectionService);
-
-            // Convert AppTypes to Dictionary for persistence
-            var appTypesDict = mappingService.AppTypes.ToDictionary(
-                kvp => kvp.Key,
-                kvp => kvp.Value
-            );
-
-            var appHeaderImagesDict = mappingService.AppHeaderImages.ToDictionary(
-                kvp => kvp.Key,
-                kvp => kvp.Value
-            );
-
-            // Get the API version used for enumeration
-            var apiVersion = enumerationService.LastApiVersionUsed;
-            Console.WriteLine($"API Version Used: {apiVersion}");
-
-            var depotRelationshipsDict = mappingService.DepotRelationships.ToDictionary(
-                kvp => kvp.Key,
-                kvp => kvp.Value.Values.ToList());
-            await persistenceService.SaveToJsonAsync(depotMappingsDict, appNamesDict, finalChangeNumber, depotOwnersDict, appTypesDict, appHeaderImagesDict, apiVersion, depotRelationshipsDict);
+            if (pendingAppIds.Count > 0)
+            {
+                Console.WriteLine($"::warning::{pendingAppIds.Count} apps were not fetched and carry over to the next run");
+            }
 
             Console.WriteLine();
             Console.WriteLine("Collection complete!");
-            Console.WriteLine($"Total depot mappings: {depotMappingsDict.Count}");
-            Console.WriteLine($"Total unique apps: {appNamesDict.Count}");
-
-            // Cleanup
-            isRunning = false;
-            connectionService.Disconnect();
+            Console.WriteLine($"Total depot mappings: {mappingService.DepotMappings.Count}");
+            Console.WriteLine($"Total unique apps: {mappingService.AppNames.Count}");
 
             return 0;
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"Error: {ex.Message}");
-            Console.WriteLine(ex.StackTrace);
+            Console.WriteLine($"Error: {ex}");
             return 1;
         }
+        finally
+        {
+            // Every exit after the client exists disconnects: on Linux a connection left open after a failed
+            // connect kept the process running after Main returned.
+            connectionService.Disconnect();
+        }
+    }
+
+    internal static async Task<(uint FinalChangeNumber, List<uint> AppIds)> ReadAppListAsync(
+        Func<Task<uint>> getCurrentChangeNumberAsync,
+        Func<Task<(List<uint> AppIds, bool IsAppList)>> enumerateAppIdsAsync,
+        IReadOnlyCollection<uint> seedPendingAppIds,
+        IReadOnlyCollection<uint> knownAppIds)
+    {
+        // Read before the scan, so a change made while it runs is fetched again by the next run, not skipped.
+        uint finalChangeNumber = await getCurrentChangeNumberAsync();
+
+        // Enumerate app IDs
+        Console.WriteLine("Enumerating app IDs via PICS...");
+        (List<uint> appIds, bool isAppList) = await enumerateAppIdsAsync();
+        if (!isAppList)
+        {
+            // Only Steam's app list leaves delisted games out, so a run on the changed apps asks about those alone.
+            knownAppIds = [];
+        }
+        if (seedPendingAppIds.Count > 0 || knownAppIds.Count > 0)
+        {
+            int listed = appIds.Count;
+            HashSet<uint> listedSet = [.. appIds];
+            // Pending apps named by this list run first so unanswered ones stay at the back of the next run.
+            appIds = seedPendingAppIds.Where(listedSet.Contains)
+                .Union(appIds)
+                .Union(knownAppIds)
+                .Union(seedPendingAppIds)
+                .ToList();
+            Console.WriteLine($"Added {appIds.Count - listed} apps the last map knew or did not fetch that this run's app list left out");
+        }
+        Console.WriteLine($"Found {appIds.Count} app IDs to process");
+        Console.WriteLine();
+        return (finalChangeNumber, appIds);
+    }
+
+    internal static bool CanSaveRun(bool incrementalOnly, bool seedHasDepots, IReadOnlyCollection<uint> unfetchedAppIds)
+    {
+        return unfetchedAppIds.Count == 0 || (incrementalOnly && seedHasDepots);
+    }
+
+    internal static List<uint> CombinePendingAppIds(
+        DepotMappingService.FetchResult mainResult,
+        DepotMappingService.FetchResult orphanResult)
+    {
+        return mainResult.UnfetchedAppIds
+            .Union(orphanResult.UnfetchedAppIds)
+            .Union(mainResult.LeftOutAppIds)
+            .Union(orphanResult.LeftOutAppIds)
+            .ToList();
     }
 
     private static string? GetArgValue(string[] args, string argName)
@@ -259,38 +268,5 @@ class Program
             }
         }
         return null;
-    }
-
-    private static async Task<uint> GetCurrentChangeNumberAsync(SteamConnectionService connectionService)
-    {
-        try
-        {
-            var job = connectionService.Apps.PICSGetChangesSince(0, false, false);
-            var tcs = new TaskCompletionSource<uint>();
-
-            Action<SteamKit2.SteamApps.PICSChangesCallback>? handler = null;
-            handler = callback =>
-            {
-                if (callback.JobID == job.JobID)
-                {
-                    tcs.TrySetResult(callback.CurrentChangeNumber);
-                }
-            };
-
-            using var subscription = connectionService.CallbackManager.Subscribe(handler!);
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-
-            while (!tcs.Task.IsCompleted && !cts.Token.IsCancellationRequested)
-            {
-                connectionService.CallbackManager.RunWaitCallbacks(TimeSpan.FromMilliseconds(50));
-                await Task.Delay(10);
-            }
-
-            return await tcs.Task;
-        }
-        catch
-        {
-            return 0;
-        }
     }
 }
