@@ -517,6 +517,84 @@ public sealed class FetchAppsTests
     }
 
     [Fact]
+    public async Task AppThatNeverHasAText_IsAskedThreeTimesAndLeftOut()
+    {
+        var steam = new FakeSteam { Answer = id => id == 2 ? new KeyValue() : WithDepots(id) };
+        var output = new StringWriter();
+        DepotMappingService service = steam.Service(output);
+
+        FetchResult result = await service.BuildDepotIndexAsync([1, 2, 3], CancellationToken.None);
+
+        Assert.Equal<uint>([2], result.LeftOutAppIds);
+        Assert.Empty(result.UnfetchedAppIds);
+        Assert.Equal(3, steam.Requests.Count);
+        Assert.Equal(2, steam.Renewals);
+        Assert.False(service.AppNames.ContainsKey(2));
+        Assert.Equal("Game 1", service.AppNames[1]);
+        Assert.Equal("Game 3", service.AppNames[3]);
+        string warning = Assert.Single(Warnings(output));
+        Assert.Contains("1 apps were left out", warning);
+    }
+
+    [Fact]
+    public async Task AppWithItsTextOnANewSession_IsReadInTheSameRun()
+    {
+        var steam = new FakeSteam();
+        steam.Answer = id => id == 2 && steam.Renewals == 0 ? new KeyValue() : WithDepots(id);
+        DepotMappingService service = steam.Service();
+
+        FetchResult result = await service.BuildDepotIndexAsync([1, 2], CancellationToken.None);
+
+        Assert.Equal("Game 2", service.AppNames[2]);
+        Assert.Equal<uint>([2], service.DepotMappings[3]);
+        Assert.Empty(result.LeftOutAppIds);
+        Assert.Equal(2, steam.Requests.Count);
+        Assert.Equal(1, steam.Renewals);
+    }
+
+    [Fact]
+    public async Task AppThatHoldsNothingAtSteam_IsAskedOnceAndNotLeftOut()
+    {
+        var steam = new FakeSteam
+        {
+            Answer = id => id == 2 ? new KeyValue() : WithDepots(id),
+            Hash = id => id == 2 ? null : new byte[20]
+        };
+        var output = new StringWriter();
+        DepotMappingService service = steam.Service(output);
+
+        FetchResult result = await service.BuildDepotIndexAsync([1, 2, 3], CancellationToken.None);
+
+        Assert.Single(steam.Requests);
+        Assert.Equal(0, steam.Renewals);
+        Assert.Empty(result.LeftOutAppIds);
+        Assert.Empty(result.UnfetchedAppIds);
+        Assert.Empty(Warnings(output));
+        Assert.Equal("unknown", service.AppTypes[2]);
+    }
+
+    [Fact]
+    public async Task ManyAppsWithoutText_DoNotStopTheRunWhenARequestFails()
+    {
+        // Steam answers for the 30 apps, so they do not count toward the 20 it could not answer for.
+        var steam = new FakeSteam
+        {
+            Answer = id => id <= 30 ? new KeyValue() : WithDepots(id),
+            Fails = ids => ids.Contains(550u)
+        };
+        var output = new StringWriter();
+        DepotMappingService service = steam.Service(output);
+
+        FetchResult result = await service.BuildDepotIndexAsync([.. Range(1, 600)], CancellationToken.None);
+
+        Assert.Equal<uint>([.. Range(1, 30), 550], result.LeftOutAppIds);
+        Assert.True(Program.CanSaveRun(incrementalOnly: false, seedHasDepots: true, result.UnfetchedAppIds));
+        Assert.Equal("Game 600", service.AppNames[600]);
+        string warning = Assert.Single(Warnings(output));
+        Assert.Contains("31 apps", warning);
+    }
+
+    [Fact]
     public async Task BuildDepotIndex_StopsAtDeadline_WithoutCanaryOrRenewal()
     {
         using var deadline = new CancellationTokenSource();
@@ -640,6 +718,8 @@ public sealed class FetchAppsTests
         public List<uint[]> Requests { get; } = [];
         public int Renewals { get; private set; }
         public Func<uint, KeyValue> Answer { get; set; } = WithDepots;
+        // Steam names the hash of every text, also of one it leaves out. Only an app that holds nothing has none.
+        public Func<uint, byte[]?> Hash { get; set; } = _ => new byte[20];
         // Steam splits a large answer into parts that can arrive in any order, so the apps come back in that order.
         public Func<IReadOnlyCollection<uint>, IEnumerable<uint>> ArrivalOrder { get; set; } = appIds => appIds;
         // A request holding such an app times out, as Steam does when it stops answering.
@@ -661,7 +741,7 @@ public sealed class FetchAppsTests
             {
                 throw new TimeoutException("Steam did not answer");
             }
-            List<PicsApp> apps = ArrivalOrder(appIds).Select(id => new PicsApp(id, Answer(id))).ToList();
+            List<PicsApp> apps = ArrivalOrder(appIds).Select(id => new PicsApp(id, Answer(id), Hash(id))).ToList();
             return Task.FromResult<(bool Complete, List<PicsApp>? Apps)>((!CutOff(appIds), apps));
         }
 

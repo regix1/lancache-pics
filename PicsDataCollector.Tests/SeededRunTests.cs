@@ -1,6 +1,7 @@
 using System.Net;
 using PicsDataCollector.Models;
 using PicsDataCollector.Services;
+using SteamKit2;
 using Xunit;
 using static PicsDataCollector.Tests.FetchAppsTests;
 
@@ -227,6 +228,72 @@ public sealed class SeededRunTests : IDisposable
     }
 
     [Fact]
+    public async Task FullRunWithAnAppWithoutText_KeepsWhatTheLastMapKnew_AndTheNextRunAsksForIt()
+    {
+        const string pictureUrl = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/80/abc/header.jpg";
+        var names = new Dictionary<uint, string> { [60] = "Other Game", [80] = "Known Game" };
+        var types = new Dictionary<uint, string> { [60] = "game", [80] = "game" };
+        var headerImages = new Dictionary<uint, string> { [80] = pictureUrl };
+        var relationships = new Dictionary<uint, List<PicsDepotRelationship>>
+        {
+            [81] = [DepotIdentity.CreateRelationship(80, 81, null, null, true)],
+            [500] =
+            [
+                DepotIdentity.CreateRelationship(60, 500, null, null, true),
+                DepotIdentity.CreateRelationship(80, 500, null, null, true)
+            ]
+        };
+        var steam = new FakeSteam { Answer = id => id == 80 ? new KeyValue() : WithDepots(id) };
+        DepotMappingService service = steam.Service();
+
+        DepotMappingService.FetchResult result = await service.BuildDepotIndexAsync([60, 80], CancellationToken.None);
+        service.RestoreLeftOutApps(result.LeftOutAppIds, names, types, headerImages, relationships);
+
+        Assert.True(service.DepotMappings.ContainsKey(81));
+        Assert.Equal(80u, service.DepotOwners[81]);
+        // App 60 was answered without depot 500, so only the app without a text comes back on it.
+        Assert.Equal<uint>([80], service.DepotMappings[500]);
+        Assert.Equal("Known Game", service.AppNames[80]);
+        Assert.Equal("game", service.AppTypes[80]);
+        Assert.Equal(pictureUrl, service.AppHeaderImages[80]);
+        Assert.Equal<uint>([80], Program.CombinePendingAppIds(result, new DepotMappingService.FetchResult([], [])));
+    }
+
+    [Fact]
+    public async Task OwnerFirstSeenWithoutText_GetsItsDepotInTheNextRun()
+    {
+        // Game 10 lists depot 11, which app 900 lends it.
+        bool textSent = false;
+        var steam = new FakeSteam
+        {
+            Answer = id => id switch
+            {
+                10 => DepotFromApp(10, 11, 900),
+                900 when !textSent => new KeyValue(),
+                _ => WithDepots(id)
+            }
+        };
+        DepotMappingService firstRun = steam.Service();
+        DepotMappingService.FetchResult result = await firstRun.BuildDepotIndexAsync([10, 20], CancellationToken.None);
+        var persistence = new DataPersistenceService(Path.Combine(_folder, "map.json"));
+        await persistence.SaveMappingsAsync(firstRun, 5, [], Program.CombinePendingAppIds(result, new DepotMappingService.FetchResult([], [])));
+        (PicsJsonData? seed, uint _) = await persistence.LoadExistingDataAsync();
+        (Dictionary<uint, HashSet<uint>> depotMappings, Dictionary<uint, string> appNames, Dictionary<uint, uint> depotOwners, Dictionary<uint, string> appTypes, Dictionary<uint, string> headerImages, Dictionary<uint, List<PicsDepotRelationship>> relationships, _, List<uint> pendingAppIds) =
+            persistence.ExtractMappingsFromData(seed);
+        // Nothing is known about app 900 yet, so the one game that lists the depot names it.
+        Assert.Equal(10u, depotOwners[11]);
+
+        textSent = true;
+        DepotMappingService nextRun = steam.Service();
+        nextRun.LoadExistingMappings(depotMappings, appNames, depotOwners, appTypes, headerImages, relationships);
+        await nextRun.BuildDepotIndexAsync(pendingAppIds, CancellationToken.None);
+
+        Assert.Equal(900u, nextRun.DepotOwners[11]);
+        Assert.Equal("Game 900", nextRun.AppNames[900]);
+        Assert.Equal("game", nextRun.AppTypes[900]);
+    }
+
+    [Fact]
     public async Task FullRun_RestoresAnAppRefusedInTheOrphanPhase()
     {
         var steam = new FakeSteam { Answer = id => id == 70 ? Refused(id) : WithDepots(id) };
@@ -309,7 +376,7 @@ public sealed class SeededRunTests : IDisposable
                 true,
                 appIds.Select(id => new DepotMappingService.PicsApp(id, KeyValueText.Parse($$"""
                     "{{id}}" { "common" { "name" "Test game" "type" "game" "header_image" "header.jpg" } "depots" { "71" { "manifests" { "public" { "gid" "1" } } } } }
-                    """))).ToList())),
+                    """), new byte[20])).ToList())),
             () => Task.CompletedTask,
             new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan },
             TextWriter.Null);

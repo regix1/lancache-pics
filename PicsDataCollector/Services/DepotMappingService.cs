@@ -7,8 +7,8 @@ namespace PicsDataCollector.Services;
 
 public class DepotMappingService
 {
-    // One app of a PICS answer: the two members every FetchAppsAsync caller reads.
-    internal sealed record PicsApp(uint ID, KeyValue KeyValues);
+    // One app of a PICS answer: its ID, its text, and the hash by which Steam names that text.
+    internal sealed record PicsApp(uint ID, KeyValue KeyValues, byte[]? SHAHash);
     public sealed record FetchResult(List<uint> UnfetchedAppIds, List<uint> LeftOutAppIds);
 
     private readonly Func<IReadOnlyCollection<uint>, Task<(bool Complete, List<PicsApp>? Apps)>> _sendPicsRequest;
@@ -580,7 +580,13 @@ public class DepotMappingService
 
         try
         {
-            answered.AddRange(await FetchAppsAsync(pending, ct));
+            List<PicsApp> apps = await FetchAppsAsync(pending, ct);
+            answered.AddRange(apps.Where(app => !IsUnread(app)));
+            // Steam named these apps without their text on every try. They are not in _leftOutApps, whose limit stops a run
+            // that Steam no longer answers: these requests were answered, and the next run asks for the apps again.
+            List<uint> unread = apps.Where(IsUnread).Select(app => app.ID).ToList();
+            phaseLeftOut.AddRange(unread.Except(phaseLeftOut).ToList());
+            followUpLeftOut?.AddRange(unread);
             return;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -912,7 +918,8 @@ public class DepotMappingService
 
     // FetchAppsAsync asks Steam about appIds. When Steam leaves depots out of
     // every app and also out of the canary, the session is cut off, so it logs
-    // in again and retries. It throws if the answers stay stripped.
+    // in again and retries. It throws if the answers stay stripped. An answer that
+    // leaves an app unread is retried too, and the last one is returned as it is.
     internal async Task<List<PicsApp>> FetchAppsAsync(IReadOnlyCollection<uint> appIds, CancellationToken ct)
     {
         for (int attempt = 1; ; attempt++)
@@ -926,11 +933,12 @@ public class DepotMappingService
             try
             {
                 List<PicsApp> apps = await RequestAppsAsync(appIds, ct);
-                if (apps.Any(a => HasDepots(a.KeyValues)) || await CanaryHasDepotsAsync(ct))
+                bool depotsSent = apps.Any(a => HasDepots(a.KeyValues)) || await CanaryHasDepotsAsync(ct);
+                if (depotsSent && (attempt == MaxFetchAttempts || !apps.Any(IsUnread)))
                 {
                     return apps;
                 }
-                problem = "Steam left out their depots";
+                problem = depotsSent ? "Steam named some of them without their text" : "Steam left out their depots";
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -988,7 +996,7 @@ public class DepotMappingService
             await CreateProductJob(steamApps, requests).ToTask().WaitAsync(TimeSpan.FromMinutes(5));
         return (results.Complete, results.Results?
             .SelectMany(callback => callback.Apps.Values)
-            .Select(app => new PicsApp(app.ID, app.KeyValues))
+            .Select(app => new PicsApp(app.ID, app.KeyValues, app.SHAHash))
             .ToList());
     }
 
@@ -1004,6 +1012,9 @@ public class DepotMappingService
         await _renewSession();
         _appsThisSession = 0;
     }
+
+    // Steam names the hash of a text it did not send. An app without a hash has no text to read.
+    private static bool IsUnread(PicsApp app) => app.KeyValues.Children.Count == 0 && app.SHAHash is { Length: > 0 };
 
     internal static bool HasDepots(KeyValue kv)
     {
