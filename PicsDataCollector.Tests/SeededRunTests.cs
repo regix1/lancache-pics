@@ -52,6 +52,7 @@ public sealed class SeededRunTests : IDisposable
             uint changedGameId = GamesSharingTheDepot[run];
             incrementalRun.ProcessAppDepots(changedGameId, DepotFromApp(changedGameId, SharedDepotId, RedistributableAppId));
             incrementalRun.RebuildDerivedOwners();
+            incrementalRun.RemoveAppsFromUnlistedDepots();
             await output.SaveMappingsAsync(incrementalRun, 42488606, discoveredAt, []);
 
             string seedOrder = string.Join(",", RelationshipSources(seed));
@@ -96,6 +97,24 @@ public sealed class SeededRunTests : IDisposable
                 $"A full run whose answer parts arrived in order {string.Join(",", arrivalOrder)} wrote depot {SharedDepotId} with appIds {string.Join(",", written!.DepotMappings![SharedDepotId.ToString()].AppIds!)} and relationships from {string.Join(",", RelationshipSources(written))}; "
                 + $"with parts in order {string.Join(",", arrivalOrders[0])} the same answers wrote appIds {string.Join(",", first!.DepotMappings![SharedDepotId.ToString()].AppIds!)} and relationships from {string.Join(",", RelationshipSources(first))}, so the digest differs and the workflow would publish a release.");
         }
+    }
+
+    // An hourly run also reads the other apps of a depot that an app newly lists. A full run reads every app anyway.
+    [Fact]
+    public async Task FullRunWithADepotOfTwoGames_AsksForEachGameOnce()
+    {
+        var steam = new FakeSteam
+        {
+            Answer = id => KeyValueText.Parse($$"""
+                "{{id}}" { "common" { "name" "Game {{id}}" "type" "Game" } "depots" { "500" { "manifests" { "public" { "gid" "1" } } } } }
+                """)
+        };
+        DepotMappingService service = steam.Service();
+
+        await service.BuildDepotIndexAsync([60, 70], CancellationToken.None);
+
+        Assert.Equal<uint>([60, 70], steam.Requests.SelectMany(ids => ids));
+        Assert.Equal<uint>([60, 70], service.DepotMappings[500]);
     }
 
     [Fact]

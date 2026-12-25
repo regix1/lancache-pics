@@ -12,6 +12,10 @@ public class PicsEnumerationService
     private const int MaxAttempts = 3;
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
 
+    // SteamKit2 stops its job timer when the connection drops, so a job created just after a drop never ends.
+    // This wait ends on its own, and it is longer than DepotMappingService.PicsJobLimit.
+    internal TimeSpan AnswerLimit { get; init; } = TimeSpan.FromMinutes(2);
+
     public PicsEnumerationService(SteamConnectionService connectionService)
         : this(connectionService, connectionService.RenewSessionAsync)
     {
@@ -62,7 +66,6 @@ public class PicsEnumerationService
         return (await GetAppListV1Async(), true);
     }
 
-    // Fails the run instead of saving change number 0, which would turn the next incremental run into a scan of every app.
     public async Task<uint> GetCurrentChangeNumberAsync()
     {
         SteamApps.PICSChangesCallback changes = await GetChangesSinceAsync("Reading the current change number", 0, sendAppChangelist: false);
@@ -72,12 +75,18 @@ public class PicsEnumerationService
     // SteamKit2 fails every job sent on a dropped session at once, so the session is renewed before each new try.
     private Task<SteamApps.PICSChangesCallback> GetChangesSinceAsync(string operation, uint changeNumber, bool sendAppChangelist)
     {
-        return RetryAsync(operation, () =>
+        return RetryAsync(operation, async () =>
         {
             AsyncJob<SteamApps.PICSChangesCallback> job = _connectionService.Apps.PICSGetChangesSince(changeNumber, sendAppChangelist, sendPackageChangelist: false);
             // SteamKit2 cancels a job at its own 10 s default, so the wait is set on the job itself.
             job.Timeout = DepotMappingService.PicsJobLimit;
-            return job.ToTask();
+            SteamApps.PICSChangesCallback changes = await job.ToTask().WaitAsync(AnswerLimit);
+            // Number 0 means the read failed. Saved in the file, it would turn the next incremental run into a scan of every app.
+            if (changes.CurrentChangeNumber == 0)
+            {
+                throw new InvalidOperationException("Steam answered with change number 0");
+            }
+            return changes;
         }, _renewSession);
     }
 

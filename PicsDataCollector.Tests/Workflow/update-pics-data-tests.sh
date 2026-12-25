@@ -18,7 +18,8 @@ SEED_CHANGE_NUMBER=42000017
 SEED_UPDATED='2026-12-19T10:00:00Z'
 
 # Reads the steps of the one job into files: step.<n>.<key>, step.<n>.env.<NAME>, step.<n>.with.<name>,
-# job.env.<NAME>, wf.env.<NAME> and steps.count. Block scalars keep their lines, dedented as YAML does.
+# job.env.<NAME>, wf.env.<NAME>, wf.run-name, wf.concurrency.<key>, wf.permissions.<name> and steps.count.
+# Block scalars keep their lines, dedented as YAML does.
 read -r -d '' PARSE_AWK <<'AWK'
 function indent_of(line,   i) { i = match(line, /[^ ]/); return i ? i - 1 : length(line) }
 function scalar(v,   out, i, c) {
@@ -89,10 +90,12 @@ function set_value(name, raw, parent_indent) {
   text = substr(line, ind + 1)
   if (ind == 0) {
     split_key(text)
-    section = (k == "jobs") ? "jobs" : (k == "env") ? "wfenv" : "other"
+    section = (k == "jobs") ? "jobs" : (k == "env") ? "wfenv" : (k == "concurrency" || k == "permissions") ? k : "other"
+    if (k == "run-name") set_value("wf.run-name", v, ind)
     next
   }
   if (section == "other") next
+  if (section == "concurrency" || section == "permissions") { if (ind == 2) { split_key(text); set_value("wf." section "." k, v, ind) } next }
   if (section == "wfenv") { if (ind == 2) { split_key(text); set_value("wf.env." k, v, ind) } next }
   if (ind == 2) {
     jobs++
@@ -475,11 +478,13 @@ clear_machine_folders() {
   done
 }
 
-# Runs the workflow's job once, as one hosted run started by a schedule. The run ID defaults to the digits
-# of the label and the attempt to 1; a re-run passes the first attempt's run ID and a higher attempt.
-# Leaves RUN_DIR/summary.md, RUN_DIR/steps (one "<outcome><TAB><name>" line per step) and RUN_DIR/job-status.
+# Runs the workflow's job once, as one hosted run started by a schedule, or by a person when the first argument is
+# "manual full" or "manual incremental". The run ID defaults to the digits of the label and the attempt to 1; a
+# re-run passes the first attempt's run ID and a higher attempt.
+# Leaves RUN_DIR/summary.md, RUN_DIR/steps (one "<outcome><TAB><name>" line per step) and RUN_DIR/job-status, and
+# sets RUN_NAME and RUN_GROUP to the run's name and concurrency group, as GitHub works them out before any step.
 run_workflow() {
-  local schedule="$1" label="$2" run_id="${3:-${2//[!0-9]/}}" attempt="${4:-1}"
+  local schedule="$1" label="$2" run_id="${3:-${2//[!0-9]/}}" attempt="${4:-1}" event=schedule
   RUN_DIR="$TEST_TMP/$label"
   WORKSPACE="$RUN_DIR/workspace"
   PARSED="$RUN_DIR/parsed"
@@ -498,8 +503,13 @@ run_workflow() {
 
   awk -v OUT="$PARSED" "$PARSE_AWK" "$WORKFLOW" || exit 2
 
-  ctx_set github.event_name schedule
-  ctx_set github.event.schedule "$schedule"
+  if [[ $schedule == "manual "* ]]; then
+    event=workflow_dispatch
+    ctx_set github.event.inputs.mode "${schedule#manual }"
+  else
+    ctx_set github.event.schedule "$schedule"
+  fi
+  ctx_set github.event_name "$event"
   ctx_set github.repository example/lancache-pics
   ctx_set github.token fake-token
   ctx_set github.workspace "$WORKSPACE"
@@ -512,11 +522,13 @@ run_workflow() {
   for variable in "$TEST_STATE"/variables/*; do
     [ -f "$variable" ] && ctx_set "vars.${variable##*/}" "$(cat "$variable")"
   done
+  RUN_NAME="$(evaluate template "$(read_value "$PARSED/wf.run-name")")" || exit 2
+  RUN_GROUP="$(evaluate template "$(read_value "$PARSED/wf.concurrency.group")")" || exit 2
 
   RUN_ENV=(
     "PATH=$TEST_TMP/bin:$PATH" "HOME=$HOME_DIR" "LANG=C.UTF-8" "CI=true" "GITHUB_ACTIONS=true"
     "GITHUB_WORKSPACE=$WORKSPACE" "RUNNER_TEMP=$RUN_DIR/runner-temp" "GITHUB_REPOSITORY=example/lancache-pics"
-    "GITHUB_EVENT_NAME=schedule" "GITHUB_STEP_SUMMARY=$RUN_DIR/summary.md"
+    "GITHUB_EVENT_NAME=$event" "GITHUB_STEP_SUMMARY=$RUN_DIR/summary.md"
     "TEST_STATE=$TEST_STATE" "TEST_SCENARIO=$TEST_SCENARIO" "TEST_RUN=$label"
   )
   STEP_ENV=()
@@ -702,7 +714,8 @@ new_release() {
   echo "$folder"
 }
 
-# A transient GitHub API failure the test arms in $TEST_STATE/fault as "<gh release command> <point>". Points:
+# A transient GitHub API failure the test arms in $TEST_STATE/fault as "<gh release command> <point>". The two
+# questions before a publish have names of their own: run-list, and newest for the release list. Points:
 # before (the call changes nothing), after (the change is made, the answer is lost), and for create also
 # after-release (the release exists without its asset). always fails every call before its change, after-always
 # fails every call after its change, hang never answers once (for create, upload and edit), and hang-always never
@@ -773,7 +786,7 @@ fake_gh() {
   fi
   local -a positional=() patterns=()
   local limit=30 json="" query="" directory="." output="" title="" notes="" notes_file="" body="" clobber=false
-  local exclude_drafts=false draft="" paginate=false method=GET
+  local exclude_drafts=false draft="" paginate=false method=GET workflow="" status=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --draft) draft=true; shift ;;
@@ -794,6 +807,8 @@ fake_gh() {
       -b | --body) body="$2"; shift 2 ;;
       -X | --method) method="$2"; shift 2 ;;
       -R | --repo) shift 2 ;;
+      -w | --workflow) workflow="$2"; shift 2 ;;
+      -s | --status) status="$2"; shift 2 ;;
       --clobber) clobber=true; shift ;;
       --exclude-pre-releases | --yes | -y | --cleanup-tag | --verify-tag) shift ;;
       -*) unsupported "gh $group $command $1" ;;
@@ -833,7 +848,20 @@ fake_gh() {
           printf 'delete\t%s\t%s\t%s\n' "$TEST_RUN" "$tag" "$release_id" >> "$TEST_STATE/gh.log" ;;
         *) unsupported "gh api $method $endpoint" ;;
       esac ;;
+    # Answers with the names in $TEST_STATE/runs-in-progress, one per line.
+    "run list")
+      [ "$workflow $status $json" == "update-pics-data.yml in_progress displayTitle" ] || unsupported "gh run list --workflow $workflow --status $status --json $json"
+      printf '%s runs\n' "$TEST_RUN" >> "$TEST_STATE/questions"
+      fault="$(take_fault run-list)"
+      [ "$fault" != before ] || transient_failure
+      print_json "$(cat "$TEST_STATE/runs-in-progress" 2> /dev/null | jq -R -s 'split("\n") | map(select(. != "") | {displayTitle: .})')" "$query" ;;
     "release list")
+      # A lookup of the newest release by a run that already made its draft is the second question of the publish step.
+      if [ "$exclude_drafts $limit" == "true 1" ] && grep -q "^create"$'\t'"$TEST_RUN"$'\t' "$TEST_STATE/gh.log"; then
+        printf '%s newest\n' "$TEST_RUN" >> "$TEST_STATE/questions"
+        fault="$(take_fault newest)"
+        [ "$fault" != before ] || transient_failure
+      fi
       fault="$(take_fault list)"
       [ "$fault" != before ] || transient_failure
       if [ -n "$json" ]; then
@@ -930,9 +958,11 @@ fake_gh() {
 
 # Stands in for the collector. It records what it started from, then acts out the test's scenario:
 # collector-fails exits 1 and writes nothing; no-depot-change and depot-change write a map that reached
-# the change number in $TEST_STATE/steam-change-number, the second one with one depot more.
+# the change number in $TEST_STATE/steam-change-number, the second one with one depot more; first-map writes a map of
+# 200,000 depots without a seed. While it works, another run publishes the release named in
+# $TEST_STATE/release-during-run, when the test wrote that file.
 fake_collector() {
-  local map=output/pics_depot_mappings.json change_number now
+  local map=output/pics_depot_mappings.json change_number now folder
   echo "$TEST_RUN" >> "$TEST_STATE/collector-runs"
   printf '%s\n' "$@" > "$TEST_STATE/collector-arguments.$TEST_RUN"
   env > "$TEST_STATE/collector-environment.$TEST_RUN"
@@ -940,6 +970,10 @@ fake_collector() {
     jq -r '.metadata.lastChangeNumber' "$map" > "$TEST_STATE/collector-seed.$TEST_RUN"
   else
     echo none > "$TEST_STATE/collector-seed.$TEST_RUN"
+  fi
+  if [ -f "$TEST_STATE/release-during-run" ]; then
+    folder="$(new_release "$(cat "$TEST_STATE/release-during-run")" "Steam Data Update" "notes" false)"
+    make_map "$SEED_DEPOTS" 42000400 "$SEED_UPDATED" > "$folder/assets/pics_depot_mappings.json"
   fi
   case "$TEST_SCENARIO" in
     collector-fails)
@@ -954,6 +988,7 @@ fake_collector() {
         | if $scenario == "depot-change" then .depotMappings["99999"] = (.depotMappings | to_entries[0].value) else . end
         | .metadata.totalMappings = (.depotMappings | length)' "$map" > "$map.next"
       mv "$map.next" "$map" ;;
+    first-map) make_map 200000 "$(cat "$TEST_STATE/steam-change-number")" "$(date -u +%FT%TZ)" > "$map" ;;
     *) unsupported "collector scenario $TEST_SCENARIO" ;;
   esac
 }
@@ -1535,6 +1570,263 @@ publish_keeps_the_newest_50_releases() {
   [ "$failures" -eq 0 ]
 }
 
+# The Sunday timer and a manual full run share one concurrency group and one name, every other run has the other
+# group and name, and the collector gets the mode that goes with them. The lookup of runs needs its own permission.
+full_runs_have_their_own_group_and_name() {
+  local kind mode failures=0
+  local -A names=() groups=()
+  for kind in "$WEEKLY" "manual full" "$HOURLY" "manual incremental"; do
+    mode=incremental
+    [[ $kind != "$WEEKLY" && $kind != "manual full" ]] || mode=full
+    start_test
+    TEST_SCENARIO=collector-fails
+    run_workflow "$kind" run1
+    if ! grep -qx -- "--$mode" "$TEST_STATE/collector-arguments.run1"; then
+      echo "  '$kind': the collector did not get --$mode"
+      failures=$((failures + 1))
+    fi
+    names[$mode]="${names[$mode]:-$RUN_NAME}"
+    groups[$mode]="${groups[$mode]:-$RUN_GROUP}"
+    if [ -z "$RUN_NAME" ] || [ "$RUN_NAME" != "${names[$mode]}" ] || [ -z "$RUN_GROUP" ] || [ "$RUN_GROUP" != "${groups[$mode]}" ]; then
+      echo "  '$kind': the run has the name '$RUN_NAME' and the group '$RUN_GROUP'; the other $mode run has '${names[$mode]}' and '${groups[$mode]}'"
+      failures=$((failures + 1))
+    fi
+    if [ "$(read_value "$PARSED/wf.concurrency.cancel-in-progress")" != false ]; then
+      echo "  '$kind': a new run cancels the one in progress"
+      failures=$((failures + 1))
+    fi
+    if [ "$(read_value "$PARSED/wf.permissions.actions") $(read_value "$PARSED/wf.permissions.contents")" != "read write" ]; then
+      echo "  '$kind': the token does not have actions: read and contents: write"
+      failures=$((failures + 1))
+    fi
+    end_test
+  done
+  if [ "${names[full]}" == "${names[incremental]}" ] || [ "${groups[full]}" == "${groups[incremental]}" ]; then
+    echo "  full runs and hourly runs share the name '${names[full]}' or the group '${groups[full]}'"
+    failures=$((failures + 1))
+  fi
+  [ "$failures" -eq 0 ]
+}
+
+# The name GitHub lists for a full run, taken from the workflow. Needs a started test.
+full_run_name() {
+  local CTX_FILE="$TEST_TMP/name-context" PARSED="$TEST_TMP/name-parsed"
+  mkdir -p "$PARSED"
+  : > "$CTX_FILE"
+  ctx_set github.event_name schedule
+  ctx_set github.event.schedule "$WEEKLY"
+  awk -v OUT="$PARSED" "$PARSE_AWK" "$WORKFLOW" || exit 2
+  evaluate template "$(read_value "$PARSED/wf.run-name")"
+}
+
+# An hourly run that would publish while a full run is in progress, or after another run published, must publish
+# nothing, leave no draft of its own, delete no older release or draft, say why in its summary and end well.
+overtaken_hourly_run_publishes_nothing() {
+  local case kind old_draft expected reason failures=0
+  for case in full-in-progress newer-release first-release; do
+    kind="$HOURLY"
+    start_test
+    TEST_SCENARIO=depot-change
+    echo 42000500 > "$TEST_STATE/steam-change-number"
+    old_draft="$(new_release "v2026.12.18-090000" "bot draft" "notes" true)"
+    expected="v2026.12.20-100000"
+    reason="newest release"
+    case "$case" in
+      full-in-progress)
+        expected="$SEED_TAG"
+        reason="full run"
+        full_run_name > "$TEST_STATE/runs-in-progress" ;;
+      newer-release)
+        kind="manual incremental"
+        echo "$expected" > "$TEST_STATE/release-during-run" ;;
+      first-release)
+        rm -rf "$(release_folder "$SEED_TAG")"
+        TEST_SCENARIO=first-map
+        echo "$expected" > "$TEST_STATE/release-during-run" ;;
+    esac
+    run_workflow "$kind" run1
+    grep -q "^create"$'\t'"run1"$'\t' "$TEST_STATE/gh.log" || runner_error "the $case run made no draft:"$'\n'"$(steps_of)"
+    if [ "$(cat "$RUN_DIR/job-status")" != success ]; then
+      echo "  $case: the run failed:"
+      steps_of
+      failures=$((failures + 1))
+    fi
+    if [ "$(cat "$(latest_release_folder)/tag")" != "$expected" ]; then
+      echo "  $case: the latest release is $(cat "$(latest_release_folder)/tag"), not $expected"
+      failures=$((failures + 1))
+    fi
+    if [ ! -d "$old_draft" ] || [ "$(step_outcome "Delete old releases")" != skipped ]; then
+      echo "  $case: the run that published nothing deleted older releases or drafts"
+      failures=$((failures + 1))
+    fi
+    rm -rf "$old_draft"
+    if ! check_no_draft_left "$case"; then
+      failures=$((failures + 1))
+    fi
+    if ! grep -q "Changes Committed\*\*: false" "$RUN_DIR/summary.md" || ! grep "Nothing was published" "$RUN_DIR/summary.md" | grep -Fq "$reason"; then
+      echo "  $case: the summary does not say that nothing was published because of '$reason':"
+      sed 's/^/    | /' "$RUN_DIR/summary.md"
+      failures=$((failures + 1))
+    fi
+    if ! cat "$RUN_DIR"/log.* | grep '^::notice::' | grep -Fq "$reason"; then
+      echo "  $case: no notice names '$reason'"
+      failures=$((failures + 1))
+    fi
+    end_test
+  done
+  [ "$failures" -eq 0 ]
+}
+
+# An hourly run asks first for a full run in progress and then for a newer release: a full run that ended before the
+# first question has its release found by the second. A full run asks neither and publishes over both.
+only_hourly_runs_ask_before_they_publish() {
+  local kind asked expected failures=0
+  for kind in "$HOURLY" "manual incremental" "$WEEKLY" "manual full"; do
+    start_test
+    TEST_SCENARIO=depot-change
+    echo 42000500 > "$TEST_STATE/steam-change-number"
+    expected="run1 runs,run1 newest,"
+    # The other hourly run in progress is no reason to hold a list back.
+    echo "Update PICS Depot Mappings" > "$TEST_STATE/runs-in-progress"
+    if [[ $kind == "$WEEKLY" || $kind == "manual full" ]]; then
+      expected=""
+      full_run_name >> "$TEST_STATE/runs-in-progress"
+      echo "v2026.12.20-100000" > "$TEST_STATE/release-during-run"
+    fi
+    run_workflow "$kind" run1
+    asked="$(cat "$TEST_STATE/questions" 2> /dev/null | tr '\n' ',')"
+    if [ "$asked" != "$expected" ]; then
+      echo "  '$kind': the run asked '$asked' instead of '$expected'"
+      failures=$((failures + 1))
+    fi
+    if [ "$(cat "$RUN_DIR/job-status")" != success ] \
+      || ! cmp -s "$(latest_release_folder)/assets/pics_depot_mappings.json" "$RUN_DIR/workspace/output/pics_depot_mappings.json"; then
+      echo "  '$kind': the run did not publish its map:"
+      steps_of
+      failures=$((failures + 1))
+    fi
+    if ! grep -q "Changes Committed\*\*: true" "$RUN_DIR/summary.md"; then
+      echo "  '$kind': the summary does not say that the changes were published"
+      failures=$((failures + 1))
+    fi
+    end_test
+  done
+  [ "$failures" -eq 0 ]
+}
+
+# A question that fails on every try must fail the publish step, with no release and no draft; one failed try is retried.
+failed_question_before_publishing_fails_the_step() {
+  local question failures=0
+  for question in run-list newest; do
+    start_test
+    TEST_SCENARIO=depot-change
+    echo 42000500 > "$TEST_STATE/steam-change-number"
+    echo "$question always" > "$TEST_STATE/fault"
+    run_workflow "$HOURLY" run1
+    if [ "$(step_outcome "Create release with data file")" != failure ]; then
+      echo "  $question: the publish step did not fail:"
+      steps_of
+      failures=$((failures + 1))
+    fi
+    if [ "$(cat "$TEST_STATE/fault-failures" 2> /dev/null | wc -l)" -ne 3 ]; then
+      echo "  $question: the question was not asked 3 times"
+      failures=$((failures + 1))
+    fi
+    if [ "$(cat "$(latest_release_folder)/tag")" != "$SEED_TAG" ]; then
+      echo "  $question: the run published a release"
+      failures=$((failures + 1))
+    fi
+    if ! check_no_draft_left "$question"; then
+      failures=$((failures + 1))
+    fi
+    end_test
+
+    start_test
+    TEST_SCENARIO=depot-change
+    echo 42000500 > "$TEST_STATE/steam-change-number"
+    echo "$question before" > "$TEST_STATE/fault"
+    run_workflow "$HOURLY" run1
+    if [ -f "$TEST_STATE/fault" ]; then
+      echo "  $question: the question was never asked"
+      failures=$((failures + 1))
+    fi
+    if ! check_single_published_release "$question"; then
+      failures=$((failures + 1))
+    fi
+    end_test
+  done
+  [ "$failures" -eq 0 ]
+}
+
+# Two runs that overlap must never share a tag, so a full run's tag ends in an even digit and any other in an odd one.
+# The clock starts on a second of the wrong kind and moves on by one with each tag the step makes.
+tags_of_full_and_hourly_runs_never_meet() {
+  local kind second expected tag failures=0
+  for kind in "$HOURLY" "manual incremental" "$WEEKLY" "manual full"; do
+    second=18
+    expected="v2026.12.25-100019"
+    if [[ $kind == "$WEEKLY" || $kind == "manual full" ]]; then
+      second=19
+      expected="v2026.12.25-100020"
+    fi
+    start_test
+    echo "$second" > "$TEST_STATE/clock"
+    cat > "$TEST_TMP/bin/date" << 'EOF'
+#!/usr/bin/env bash
+if [ "$*" == '+%Y.%m.%d-%H%M%S' ]; then
+  second="$(cat "$TEST_STATE/clock")"
+  echo $((second + 1)) > "$TEST_STATE/clock"
+  echo "2026.12.25-1000$second"
+else
+  command -p date "$@"
+fi
+EOF
+    chmod +x "$TEST_TMP/bin/date"
+    TEST_SCENARIO=depot-change
+    echo 42000500 > "$TEST_STATE/steam-change-number"
+    run_workflow "$kind" run1
+    tag="$(cat "$(latest_release_folder)/tag")"
+    if [ "$tag" != "$expected" ]; then
+      echo "  '$kind': the release has the tag $tag instead of $expected"
+      failures=$((failures + 1))
+    fi
+    end_test
+  done
+  [ "$failures" -eq 0 ]
+}
+
+# The draft of a run that still publishes is minutes old, so the cleanup deletes only drafts whose tag lies more than
+# an hour back. A draft with another form of tag stays.
+cleanup_keeps_the_draft_of_a_run_in_progress() {
+  local fresh old other failures=0
+  start_test
+  fresh="$(new_release "v$(date -d '10 minutes ago' +'%Y.%m.%d-%H%M%S')" "fresh draft" "notes" true)"
+  old="$(new_release "v$(date -d '2 hours ago' +'%Y.%m.%d-%H%M%S')" "old draft" "notes" true)"
+  other="$(new_release "v1.0" "other draft" "notes" true)"
+  TEST_SCENARIO=depot-change
+  echo 42000500 > "$TEST_STATE/steam-change-number"
+  run_workflow "$HOURLY" run1
+  if [ "$(step_outcome "Delete old releases")" != success ]; then
+    echo "  the cleanup did not succeed:"
+    steps_of
+    failures=$((failures + 1))
+  fi
+  if [ ! -d "$fresh" ]; then
+    echo "  a draft of ten minutes was deleted"
+    failures=$((failures + 1))
+  fi
+  if [ -d "$old" ]; then
+    echo "  a draft of two hours was not deleted"
+    failures=$((failures + 1))
+  fi
+  if [ ! -d "$other" ]; then
+    echo "  a draft with another form of tag was deleted"
+    failures=$((failures + 1))
+  fi
+  end_test
+  [ "$failures" -eq 0 ]
+}
+
 main() {
   exec 3>&2
   local -a tests=("$@")
@@ -1545,7 +1837,10 @@ main() {
       unreadable_latest_release_fails_the_download_step hung_upload_is_tried_again_and_leaves_no_draft
       publish_with_every_answer_lost_succeeds cleanup_deletes_only_the_bots_drafts
       weekly_schedule_runs_the_full_mode failed_release_lookup_stops_before_the_collector
-      empty_draft_is_not_used_as_the_latest_release publish_keeps_the_newest_50_releases)
+      empty_draft_is_not_used_as_the_latest_release publish_keeps_the_newest_50_releases
+      full_runs_have_their_own_group_and_name overtaken_hourly_run_publishes_nothing
+      only_hourly_runs_ask_before_they_publish failed_question_before_publishing_fails_the_step
+      tags_of_full_and_hourly_runs_never_meet cleanup_keeps_the_draft_of_a_run_in_progress)
   fi
   command -v jq > /dev/null || runner_error "jq is not installed"
   trap end_test EXIT

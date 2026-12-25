@@ -30,15 +30,19 @@ public class DataPersistenceService
 
     public async Task<(PicsJsonData? data, uint lastChangeNumber)> LoadExistingDataAsync()
     {
-        if (!File.Exists(_outputFilePath))
+        // A seed that exists but cannot be opened or does not parse throws: treating it as missing would start a
+        // full scan from change number 0 and publish its result over the last good map. File.Exists answers false
+        // for a file it may not read too, so the file is opened to find out.
+        string json;
+        try
+        {
+            json = await File.ReadAllTextAsync(_outputFilePath);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             Console.WriteLine($"No existing data file found at: {_outputFilePath}");
             return (null, 0);
         }
-
-        // A seed that exists but does not parse throws: treating it as missing would start a full scan
-        // from change number 0 and publish its result over the last good map.
-        string json = await File.ReadAllTextAsync(_outputFilePath);
         PicsJsonData? loaded = JsonSerializer.Deserialize<PicsJsonData>(json, JsonOptions);
 
         uint lastChangeNumber = loaded?.Metadata?.LastChangeNumber ?? 0;

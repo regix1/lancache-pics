@@ -80,7 +80,7 @@ class Program
 
         try
         {
-            // Load existing data. A seed that exists but does not parse throws here, before Steam is contacted.
+            // Load existing data. A seed that exists but cannot be opened or does not parse throws here, before Steam is contacted.
             (Models.PicsJsonData? seed, uint seedChangeNumber) = await persistenceService.LoadExistingDataAsync();
             (Dictionary<uint, HashSet<uint>> depotMappings, Dictionary<uint, string> appNames, Dictionary<uint, uint> depotOwners, Dictionary<uint, string> appTypes, Dictionary<uint, string> headerImages, Dictionary<uint, List<Models.PicsDepotRelationship>> relationships, Dictionary<uint, DateTime> seedDiscoveredAt, List<uint> seedPendingAppIds) = persistenceService.ExtractMappingsFromData(seed);
 
@@ -167,6 +167,10 @@ class Program
             {
                 List<uint> leftOutAppIds = mainResult.LeftOutAppIds.Union(orphanResult.LeftOutAppIds).ToList();
                 mappingService.RestoreLeftOutApps(leftOutAppIds, appNames, appTypes, headerImages, relationships);
+            }
+            else
+            {
+                mappingService.RemoveAppsFromUnlistedDepots();
             }
 
             List<uint> pendingAppIds = CombinePendingAppIds(mainResult, orphanResult);

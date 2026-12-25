@@ -198,6 +198,27 @@ public sealed class PersistenceTests : IDisposable
         Assert.Equal(0u, changeNumber);
     }
 
+    [Fact]
+    public async Task MissingSeedFolder_LoadsNothing()
+    {
+        (PicsJsonData? seed, uint changeNumber) = await new DataPersistenceService(Path.Combine(_folder, "absent", "seed.json")).LoadExistingDataAsync();
+
+        Assert.Null(seed);
+        Assert.Equal(0u, changeNumber);
+    }
+
+    // A folder in the file's place stands for every seed that exists and cannot be opened.
+    [Fact]
+    public async Task SeedThatCannotBeOpened_Throws()
+    {
+        string path = Path.Combine(_folder, "seed.json");
+        Directory.CreateDirectory(path);
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => new DataPersistenceService(path).LoadExistingDataAsync());
+
+        Assert.Empty(Directory.GetFiles(_folder));
+    }
+
     private static Task SaveOneDepotAsync(string path)
     {
         var persistence = new DataPersistenceService(path);

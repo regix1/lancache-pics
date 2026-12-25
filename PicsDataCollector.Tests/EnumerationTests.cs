@@ -1,5 +1,6 @@
 using PicsDataCollector.Services;
 using SteamKit2;
+using SteamKit2.Internal;
 using Xunit;
 
 namespace PicsDataCollector.Tests;
@@ -70,6 +71,55 @@ public sealed class EnumerationTests
         await Assert.ThrowsAsync<AsyncJobFailedException>(() => service.EnumerateAllAppIdsAsync(incrementalOnly: true, lastChangeNumberSeen: 5).WaitAsync(TimeSpan.FromSeconds(30)));
 
         Assert.Equal(2, renewals);
+    }
+
+    [Fact]
+    public async Task CurrentChangeNumber_AsksAgainWhenSteamAnswersZero()
+    {
+        var steam = new AnsweringSteam(0, 42_000_500);
+
+        uint value = await steam.Service().GetCurrentChangeNumberAsync().WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal(42_000_500u, value);
+        Assert.Equal(2, steam.Requests);
+        Assert.Equal(1, steam.Renewals);
+    }
+
+    [Fact]
+    public async Task ChangesSince_AsksAgainWhenSteamAnswersZero()
+    {
+        var steam = new AnsweringSteam(0, 42_000_500);
+
+        (List<uint> appIds, bool isAppList) = await steam.Service()
+            .EnumerateAllAppIdsAsync(incrementalOnly: true, lastChangeNumberSeen: 5)
+            .WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Empty(appIds);
+        Assert.False(isAppList);
+        Assert.Equal(2, steam.Requests);
+    }
+
+    [Fact]
+    public async Task CurrentChangeNumber_ThrowsWhenEveryAnswerIsZero()
+    {
+        var steam = new AnsweringSteam(0, 0, 0);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => steam.Service().GetCurrentChangeNumberAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.Equal(3, steam.Requests);
+        Assert.Equal(2, steam.Renewals);
+    }
+
+    [Fact]
+    public async Task ChangesSince_ThrowsWhenEveryAnswerIsZero()
+    {
+        var steam = new AnsweringSteam(0, 0, 0);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => steam.Service()
+            .EnumerateAllAppIdsAsync(incrementalOnly: true, lastChangeNumberSeen: 5)
+            .WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.Equal(3, steam.Requests);
     }
 
     [Fact]
@@ -177,5 +227,58 @@ public sealed class EnumerationTests
         Assert.Single(result["apps"].Children);
         Assert.Equal(2, calls);
         Assert.Equal(1, delays);
+    }
+
+    // A client that counts as connected without a network. It answers each request for changes with the next of the
+    // given change numbers; null stands for an answer that never comes.
+    internal sealed class AnsweringSteam : IDebugNetworkListener
+    {
+        private readonly SteamClient _client = new();
+        private readonly Queue<uint?> _changeNumbers;
+
+        public AnsweringSteam(params uint?[] changeNumbers)
+        {
+            _changeNumbers = new Queue<uint?>(changeNumbers);
+            typeof(CMClient).GetProperty(nameof(CMClient.IsConnected))!.SetValue(_client, true);
+            _client.DebugNetworkListener = this;
+        }
+
+        public int Requests { get; private set; }
+        public int Renewals { get; private set; }
+
+        public PicsEnumerationService Service()
+        {
+            return new PicsEnumerationService(new SteamConnectionService(_client), RenewAsync) { AnswerLimit = TimeSpan.FromSeconds(3) };
+        }
+
+        public void OnIncomingNetworkMessage(EMsg msgType, byte[] message)
+        {
+        }
+
+        public void OnOutgoingNetworkMessage(EMsg msgType, byte[] message)
+        {
+            Requests++;
+            if (_changeNumbers.Dequeue() is not uint changeNumber)
+            {
+                return;
+            }
+            var answer = new ClientMsgProtobuf<CMsgClientPICSChangesSinceResponse>(EMsg.ClientPICSChangesSinceResponse)
+            {
+                TargetJobID = new PacketClientMsgProtobuf(msgType, message).SourceJobID
+            };
+            answer.Body.current_change_number = changeNumber;
+            // SteamKit2 creates the job after the send returns, and it drops an answer that comes before that.
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(200);
+                _client.GetHandler<SteamApps>()!.HandleMsg(new PacketClientMsgProtobuf(EMsg.ClientPICSChangesSinceResponse, answer.Serialize()));
+            });
+        }
+
+        private Task RenewAsync()
+        {
+            Renewals++;
+            return Task.CompletedTask;
+        }
     }
 }

@@ -21,6 +21,8 @@ public class DepotMappingService
     private readonly ConcurrentDictionary<uint, string> _appTypes = new();
     private readonly ConcurrentDictionary<uint, string> _appHeaderImages = new();
     private readonly ConcurrentDictionary<uint, byte> _scannedApps = new();  // Track scanned apps to avoid rescanning
+    // Every depot that each scanned app's answer lists, also the depots the scan skips.
+    private readonly Dictionary<uint, HashSet<uint>> _listedDepots = [];
     // Apps whose answer in the current phase carried public_only (Steam refused their token); cleared at each phase's start.
     private readonly HashSet<uint> _tokenRefusedApps = [];
     // The same apps of every phase, so a full run can restore what the last map knew of them.
@@ -496,10 +498,10 @@ public class DepotMappingService
         }
     }
 
-    // Fetches depotfromapp owners and DLC queued from an answer, 100 at a time, then the apps that those answers name,
-    // until an answer names no app that is new to this call. Apps already left out are skipped, and apps in allAppIds
-    // are left to their own batch. Answered parts are kept when narrowing stops early; unanswered apps, later chunks
-    // and the apps named so far go to unfetchedFollowUps.
+    // Fetches the apps queued from an answer (depotfromapp owners, DLC, the other apps of a newly listed depot), 100 at
+    // a time, then the apps that those answers queue, until an answer queues no app that is new to this call. Apps
+    // already left out are skipped, and apps in allAppIds are left to their own batch. Answered parts are kept when
+    // narrowing stops early; unanswered apps, later chunks and the apps named so far go to unfetchedFollowUps.
     private async Task FetchFollowUpsAsync(
         IEnumerable<uint> followUps,
         HashSet<uint> allAppIds,
@@ -738,11 +740,14 @@ public class DepotMappingService
                 return dlcAppIdsToScan;
             }
 
+            var listedDepots = new HashSet<uint>();
             foreach (var child in depots.Children)
             {
                 // LANCache Manager refuses a whole map that lists depot 0.
                 if (!uint.TryParse(child.Name, out uint depotId) || depotId == 0)
                     continue;
+
+                listedDepots.Add(depotId);
 
                 var depotFromApp = AsUInt(child["depotfromapp"]);
                 var dlcAppId = AsUInt(child["dlcappid"]);
@@ -770,6 +775,15 @@ public class DepotMappingService
                     dlcAppId,
                     hasPublicManifest);
                 var bySource = _depotRelationships.GetOrAdd(depotId, _ => new ConcurrentDictionary<uint, PicsDepotRelationship>());
+                // Steam can take a depot from its old app hours before or after it gives it to a new one, and an incremental
+                // run reads changed apps only. So the depot's other apps are read when an app newly lists it. A lent
+                // depot has not moved and can have thousands of apps.
+                if (depotFromApp == null && !bySource.ContainsKey(appId))
+                {
+                    dlcAppIdsToScan.AddRange(bySource.Values
+                        .Where(other => other.DepotFromAppId == null && !_scannedApps.ContainsKey(other.SourceAppId))
+                        .Select(other => other.SourceAppId));
+                }
                 bySource[appId] = relationship;
 
                 AddAppToDepot(depotId, appId);
@@ -782,6 +796,7 @@ public class DepotMappingService
                 }
             }
 
+            _listedDepots[appId] = listedDepots;
             _scannedApps.TryAdd(appId, 0);
         }
         catch (Exception ex)
@@ -827,6 +842,34 @@ public class DepotMappingService
                 AddAppToDepot(depotId, definingAppId);
             }
         }
+    }
+
+    // Takes each app this run read off the depots it no longer lists, so a depot that Steam moved to another app names
+    // that app. Runs after every fetch of the run, since the new app can be read after the old one. A depot that no
+    // app would be left on keeps its apps, and an answer whose token Steam refused can leave depots out, so it counts for nothing.
+    internal void RemoveAppsFromUnlistedDepots()
+    {
+        foreach ((uint depotId, ConcurrentDictionary<uint, PicsDepotRelationship> bySource) in _depotRelationships)
+        {
+            List<uint> dropped = bySource.Keys
+                .Where(appId => !_refusedAppsThisRun.Contains(appId) &&
+                                _listedDepots.TryGetValue(appId, out HashSet<uint>? listed) &&
+                                !listed.Contains(depotId))
+                .ToList();
+            if (dropped.Count == 0 || dropped.Count == bySource.Count)
+            {
+                continue;
+            }
+
+            foreach (uint appId in dropped)
+            {
+                bySource.TryRemove(appId, out _);
+            }
+            // The app list also holds apps that only lent the depot to a dropped app; the rebuild adds those still needed.
+            _depotToAppMappings[depotId] = [.. bySource.Keys];
+        }
+
+        RebuildDerivedOwners();
     }
 
     private void AddAppToDepot(uint depotId, uint appId)

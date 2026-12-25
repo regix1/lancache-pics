@@ -1,9 +1,15 @@
 name: Update PICS Depot Mappings
 
+# GitHub's list of runs does not say which timer started one, so a full run has a name of its own, which the publish
+# step looks for. The rule for "this is a full run" stands here, in the concurrency group and in the step "Determine
+# update mode", because GitHub works out the first two before any step runs. Change the three together, and the name
+# here together with the publish step.
+run-name: ${{ (github.event.schedule == '30 4 * * 0' || github.event.inputs.mode == 'full') && 'Update PICS Depot Mappings (full)' || 'Update PICS Depot Mappings' }}
+
 on:
   # Run incremental every hour
-  # Run full update every Sunday at 4:30 AM UTC. Off the hour, so it does not queue behind the
-  # hourly run and get replaced by the next one waiting in the concurrency group.
+  # Run full update every Sunday at 4:30 AM UTC. Off the hour, so the hourly run before it can publish first:
+  # an hourly run publishes nothing while a full run is in progress.
   schedule:
     - cron: '0 * * * *'      # Incremental: Every hour
     - cron: '30 4 * * 0'     # Full: Every Sunday at 4:30 AM UTC
@@ -22,11 +28,13 @@ on:
 
 permissions:
   contents: write
+  actions: read  # The publish step looks for a full run in progress
 
-# Prevent concurrent runs to avoid merge conflicts
+# GitHub keeps one waiting run per group and a newer one replaces it. Full runs have a group of their own, so no
+# hourly run can replace a waiting full run. A full run and an hourly run can overlap; the publish step lets only one publish.
 concurrency:
-  group: pics-update
-  cancel-in-progress: false  # Let current run finish, queue the next one
+  group: ${{ (github.event.schedule == '30 4 * * 0' || github.event.inputs.mode == 'full') && 'pics-update-full' || 'pics-update' }}
+  cancel-in-progress: false  # Let the current run of the group finish, queue the next one
 
 jobs:
   update-pics-data:
@@ -210,8 +218,17 @@ jobs:
           LAST_UPDATED=$(jq -r '.metadata.lastUpdated' output/pics_depot_mappings.json)
           LAST_CHANGE=$(jq -r '.metadata.lastChangeNumber' output/pics_depot_mappings.json)
 
-          # Create release tag with timestamp
+          # Create release tag with timestamp. The tag of a full run ends in an even digit and that of any other run
+          # in an odd one, so two runs that overlap never share a tag.
+          odd=1
+          if [ "${{ steps.mode.outputs.mode }}" == "full" ]; then
+            odd=0
+          fi
           RELEASE_TAG="v$(date +'%Y.%m.%d-%H%M%S')"
+          until [ $((${RELEASE_TAG: -1} % 2)) -eq "$odd" ]; do
+            sleep 1
+            RELEASE_TAG="v$(date +'%Y.%m.%d-%H%M%S')"
+          done
           RELEASE_NAME="Steam Data Update - $(date +'%Y-%m-%d')"
 
           # Create release notes
@@ -308,22 +325,55 @@ jobs:
             is_draft=$(timeout 30 gh release view "$RELEASE_TAG" --json isDraft -q '.isDraft') || return 1
             [ "$is_draft" == "false" ]
           }
+          count_full_runs() {
+            full_runs=$(timeout 30 gh run list --workflow update-pics-data.yml --status in_progress --json displayTitle -q 'map(select(.displayTitle == "Update PICS Depot Mappings (full)")) | length')
+          }
+          find_newest_tag() {
+            newest_tag=$(timeout 30 gh release list --limit 1 --exclude-drafts --json tagName -q '.[0].tagName')
+          }
+          # An hourly run must not publish over the list of a full run or of a run newer than the one it started from:
+          # the change number of the published lists would go down, and LANCache Manager would refuse the list. The
+          # order counts: a full run that ended before the first question has its release found by the second.
+          find_skip_reason() {
+            skip_reason=""
+            if [ "${{ steps.mode.outputs.mode }}" == "full" ]; then
+              return 0
+            fi
+            retry count_full_runs || return 1
+            if [ "$full_runs" -gt 0 ]; then
+              skip_reason="a full run is in progress"
+              return 0
+            fi
+            retry find_newest_tag || return 1
+            if [ "$newest_tag" != "${{ steps.latest.outputs.tag }}" ]; then
+              skip_reason="the newest release is no longer the one this run started from"
+            fi
+          }
 
           # The release stays a draft until its file is uploaded: releases/latest and the lookups above skip drafts.
-          # A draft no try could publish is deleted before the step fails, since the cleanup step only runs after a publish.
-          if ! { retry create_draft &&
+          # A draft that is not published is deleted here, since the cleanup step only runs after a publish.
+          if retry create_draft &&
             retry timeout 180 gh release upload "$RELEASE_TAG" output/pics_depot_mappings.json --clobber &&
-            retry publish; }; then
-            if ! retry delete_draft; then
-              echo "::warning::Could not delete draft release $RELEASE_TAG"
+            find_skip_reason &&
+            { [ -n "$skip_reason" ] || retry publish; }; then
+            if [ -z "$skip_reason" ]; then
+              echo "published=true" >> $GITHUB_OUTPUT
+              echo "Created release: $RELEASE_TAG"
+              exit 0
             fi
-            exit 1
+            echo "skip_reason=$skip_reason" >> $GITHUB_OUTPUT
+            echo "::notice::Nothing was published: $skip_reason. The next hourly run brings these changes."
+            exit_code=0
+          else
+            exit_code=1
           fi
-
-          echo "Created release: $RELEASE_TAG"
+          if ! retry delete_draft; then
+            echo "::warning::Could not delete draft release $RELEASE_TAG"
+          fi
+          exit "$exit_code"
 
       - name: Delete old releases
-        if: steps.check_changes.outputs.changed == 'true'
+        if: steps.release.outputs.published == 'true'
         timeout-minutes: 10
         continue-on-error: true
         env:
@@ -335,13 +385,16 @@ jobs:
           # listing calls, under the token's limit of 1,000 calls an hour.
           # The new release is already published, so a failure here warns instead of failing the run.
 
-          # A run canceled or failed while publishing can leave its draft. The concurrency group runs one run of
-          # this workflow at a time, so no draft is still being published. Only this workflow's own drafts
-          # matching the release tag format are deleted, and they are deleted by ID so a draft sharing a
-          # published release's tag never touches the published release.
+          # A run canceled or failed while publishing can leave its draft. A full run and an hourly run can overlap,
+          # so a draft may still be on its way to being published. The publish step ends after 20 minutes at the
+          # latest, so a draft whose tag lies more than an hour back is abandoned. GitHub's created_at is the date of the
+          # commit for a release, so the time in the tag counts; tags of this format sort by time as text. Only this
+          # workflow's own drafts matching the release tag format are deleted, and they are deleted by ID so a
+          # draft sharing a published release's tag never touches the published release.
           releases_file="$RUNNER_TEMP/releases.json"
+          oldest_kept_tag="v$(date -d '1 hour ago' +'%Y.%m.%d-%H%M%S')"
           if gh api --paginate "repos/${{ github.repository }}/releases?per_page=100" > "$releases_file" &&
-            DRAFT_IDS=$(jq -s -r 'add // [] | [.[] | select(.draft and (.author.login == "github-actions[bot]") and ((.tag_name // "") | test("^v[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}-[0-9]{6}$")))][0:50][].id' "$releases_file"); then
+            DRAFT_IDS=$(jq -s -r --arg oldest "$oldest_kept_tag" 'add // [] | [.[] | select(.draft and (.author.login == "github-actions[bot]") and ((.tag_name // "") | test("^v[0-9]{4}\\.[0-9]{2}\\.[0-9]{2}-[0-9]{6}$")) and .tag_name < $oldest)][0:50][].id' "$releases_file"); then
             for id in $DRAFT_IDS; do
               # A draft has no git tag yet, so there is no tag to clean up.
               if ! gh api --method DELETE "repos/${{ github.repository }}/releases/$id"; then
@@ -381,7 +434,10 @@ jobs:
             echo "- **Total Mappings**: $TOTAL_MAPPINGS" >> $GITHUB_STEP_SUMMARY
             echo "- **Last Updated**: $LAST_UPDATED" >> $GITHUB_STEP_SUMMARY
             echo "- **Last Change Number**: $LAST_CHANGE" >> $GITHUB_STEP_SUMMARY
-            echo "- **Changes Committed**: ${{ steps.release.outcome == 'success' }}" >> $GITHUB_STEP_SUMMARY
+            echo "- **Changes Committed**: ${{ steps.release.outputs.published == 'true' }}" >> $GITHUB_STEP_SUMMARY
+            if [ -n "${{ steps.release.outputs.skip_reason }}" ]; then
+              echo "- Nothing was published: ${{ steps.release.outputs.skip_reason }}. The next hourly run brings these changes." >> $GITHUB_STEP_SUMMARY
+            fi
           else
             echo "❌ Nothing was published: the run failed before its map passed the checks" >> $GITHUB_STEP_SUMMARY
           fi

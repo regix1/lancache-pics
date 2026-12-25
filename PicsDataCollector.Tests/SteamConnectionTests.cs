@@ -195,6 +195,25 @@ public sealed class SteamConnectionTests
         }
     }
 
+    // Nothing ends the first job here, as when the connection drops between the send and the creation of the job.
+    [Fact]
+    public async Task JobThatNeverEnds_StopsWaitingAtTheLimitAndTheNextTrySucceeds()
+    {
+        var steam = new EnumerationTests.AnsweringSteam(null, 42_000_500);
+
+        uint value = await steam.Service().GetCurrentChangeNumberAsync().WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.Equal(42_000_500u, value);
+        Assert.Equal(2, steam.Requests);
+        Assert.Equal(1, steam.Renewals);
+    }
+
+    [Fact]
+    public void WaitForAnAnswer_IsLongerThanTheLimitOnTheJob()
+    {
+        Assert.True(new PicsEnumerationService(new SteamConnectionService()).AnswerLimit > DepotMappingService.PicsJobLimit);
+    }
+
     private sealed class DummyCallback : CallbackMsg
     {
     }

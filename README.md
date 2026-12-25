@@ -112,9 +112,9 @@ The collector connects to Steam anonymously via SteamKit2 and queries the PICS p
 | **Incremental** | Every hour | Fetches only changes since last `lastChangeNumber` |
 | **Full** | Sundays at 04:30 UTC | Rebuilds the entire dataset from all active apps, plus every app the latest release knew. Keeps what that release knew of an app that Steam cannot answer for |
 
-An incremental run starts from the latest release's file. A run whose depot data matches that release publishes nothing; its change number and pending apps are kept in the Actions cache, and the next run applies them on top of the same release's file. An incremental run only adds depots: a depot that an app no longer lists stays under that app, and can keep its old owner, until the next full run. A full run rebuilds every mapping. It takes the app IDs from the latest release, so delisted games that Steam's app list leaves out are still asked about, and it keeps what that release knew of an app that Steam cannot answer for.
+An incremental run starts from the latest release's file. A run whose depot data matches that release publishes nothing; its change number and pending apps are kept in the Actions cache, and the next run applies them on top of the same release's file. An incremental run never removes a depot. When an app that it read no longer lists a depot and another app does, it takes the depot off the first app and chooses the owner again, so a depot that moved to another game names that game. When an app newly lists a depot, the run also reads the other apps that the map has for it, except where the depot is lent through `depotfromapp`. A depot that no other app lists stays under its old app until another app lists it or until the next full run. A full run rebuilds every mapping. It takes the app IDs from the latest release, so delisted games that Steam's app list leaves out are still asked about, and it keeps what that release knew of an app that Steam cannot answer for.
 
-The workflow refuses to publish a map with more than 5% fewer depots than the latest release, or a first map with fewer than 200,000, since a short map means Steam cut the run off. It only creates a new release when the depot data differs from the latest release; the timestamps are left out of that comparison. After a new release, it deletes releases beyond the newest 50, at most 100 per run. It also deletes the drafts that its own earlier runs left behind, at most 50 per run, and never a person's draft. Download from `releases/latest`, which always points at the newest one.
+The workflow refuses to publish a map with more than 5% fewer depots than the latest release, or a first map with fewer than 200,000, since a short map means Steam cut the run off. It only creates a new release when the depot data differs from the latest release; the timestamps are left out of that comparison. An incremental run also publishes nothing while a full run is in progress, or when the latest release is no longer the one it started from; the next incremental run brings its changes. After a new release, the workflow deletes releases beyond the newest 50, at most 100 per run. It also deletes the drafts that its own earlier runs left behind more than an hour ago, at most 50 per run, and never a person's draft. Download from `releases/latest`, which always points at the newest one.
 
 The workflow also passes `extra-depots.txt` to every run. It lists depots whose apps Steam leaves out of `IStoreService/GetAppList`, such as Fall Guys, so a normal run never asks about them. Add a depot there when a known game is missing from the map.
 
@@ -158,10 +158,10 @@ No arguments defaults to auto-detection: incremental if existing data is found, 
 
 ### Workflow Details
 
-- **Concurrency**: queued (does not cancel in-progress runs)
+- **Concurrency**: full runs and incremental runs queue separately, so an incremental run never pushes out a waiting full run, and no run cancels one in progress. A full run and an incremental run can overlap; only the full run publishes then
 - **Timeouts**: collector 60 minutes (incremental) or 240 minutes (full); publishing 20 minutes, with 180 seconds for each upload try and 30 seconds for each other GitHub call; cleanup 10 minutes, which never fails the run; checkout, setup, restore, build and download 10 minutes each
 - **Change detection**: SHA-256 of the depot data, without `metadata` and `discoveredAt`, compared against the latest release asset
-- **Releases**: tagged `v{YYYY.MM.DD-HHmmss}`, only created when data changes; the newest 50 are kept
+- **Releases**: tagged `v{YYYY.MM.DD-HHmmss}`, with an even last digit for a full run and an odd one for an incremental run; only created when data changes and no other run got ahead; the newest 50 are kept
 
 ## Technical Details
 
