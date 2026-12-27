@@ -737,6 +737,8 @@ public class DepotMappingService
 
             if (depots == KeyValue.Invalid || depots.Children == null)
             {
+                // RemoveAppsFromUnlistedDepots skips the apps whose token Steam refused, so an empty list is safe for them.
+                _listedDepots[appId] = [];
                 return dlcAppIdsToScan;
             }
 

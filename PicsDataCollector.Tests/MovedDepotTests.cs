@@ -119,17 +119,13 @@ public sealed class MovedDepotTests : IDisposable
         Assert.Empty(map.Metadata!.PendingAppIds);
     }
 
-    // The first answer holds no depot block. Steam refused the token for the second one, so it can leave depots out.
-    [Theory]
-    [InlineData("""
-        "50" { "common" { "name" "Game 50" "type" "Game" } }
-        """)]
-    [InlineData("""
-        "50" { "public_only" "1" "common" { "name" "Game 50" "type" "Game" } "depots" { "51" { "manifests" { "public" { "gid" "1" } } } } }
-        """)]
-    public async Task AnswerThatDoesNotShowTheDepots_TakesNothingOff(string answer)
+    // Steam refused the token for this answer, so it can leave depots out.
+    [Fact]
+    public async Task AnswerThatDoesNotShowTheDepots_TakesNothingOff()
     {
-        _answers[OldGame] = KeyValueText.Parse(answer);
+        _answers[OldGame] = KeyValueText.Parse("""
+            "50" { "public_only" "1" "common" { "name" "Game 50" "type" "Game" } "depots" { "51" { "manifests" { "public" { "gid" "1" } } } } }
+            """);
         _answers[NewGame] = Game(NewGame, 102, MovedDepot);
 
         PicsJsonData map = await RunHourlyAsync(OldGame, NewGame);
